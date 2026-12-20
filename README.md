@@ -30,3 +30,15 @@ Les données sont dans le fichier `sath.db`. Sur Streamlit Community Cloud, ce f
 quand l'application redémarre. Utilisez régulièrement **Sauvegarde des données** (menu de gauche) pour
 télécharger `sath.db`, et **Restaurer** pour le recharger. Pour une conservation automatique, il faudra
 brancher une base externe (par exemple Supabase).
+
+## Une seule structure, des données communes
+Toutes les personnes qui ouvrent l'application voient et complètent les mêmes données (budget, dépenses,
+activités, imprévus, discussion). Chaque ligne enregistre le nom saisi dans « Votre nom » (colonne « Saisi par »).
+
+### Protéger l'accès par un code (recommandé)
+Sur Streamlit Community Cloud : application > **Settings** > **Secrets**, puis ajoutez :
+```toml
+ACCESS_CODE = "choisissez-un-code-solide"
+```
+Donnez ce code uniquement aux membres de la structure. En local, mettez la même ligne dans `.streamlit/secrets.toml`.
+Sans `ACCESS_CODE`, l'application est ouverte à toute personne qui connaît son adresse.
