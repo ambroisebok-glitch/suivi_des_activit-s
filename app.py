@@ -1,4 +1,5 @@
 """SA-TH : plateforme de suivi agricole (gombo et patate douce)."""
+import hmac
 import io
 import sqlite3
 from contextlib import closing
@@ -32,10 +33,10 @@ LOGO = ('<svg width="46" height="46" viewBox="0 0 64 64"><circle cx="32" cy="32"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
-CREATE TABLE IF NOT EXISTS budgets(id INTEGER PRIMARY KEY AUTOINCREMENT, d TEXT, crop TEXT, amount REAL, note TEXT);
-CREATE TABLE IF NOT EXISTS expenses(id INTEGER PRIMARY KEY AUTOINCREMENT, d TEXT, crop TEXT, cat TEXT, label TEXT, amount REAL);
-CREATE TABLE IF NOT EXISTS activities(id INTEGER PRIMARY KEY AUTOINCREMENT, d TEXT, crop TEXT, text TEXT);
-CREATE TABLE IF NOT EXISTS incidents(id INTEGER PRIMARY KEY AUTOINCREMENT, d TEXT, crop TEXT, text TEXT);
+CREATE TABLE IF NOT EXISTS budgets(id INTEGER PRIMARY KEY AUTOINCREMENT, d TEXT, crop TEXT, amount REAL, note TEXT, author TEXT);
+CREATE TABLE IF NOT EXISTS expenses(id INTEGER PRIMARY KEY AUTOINCREMENT, d TEXT, crop TEXT, cat TEXT, label TEXT, amount REAL, author TEXT);
+CREATE TABLE IF NOT EXISTS activities(id INTEGER PRIMARY KEY AUTOINCREMENT, d TEXT, crop TEXT, text TEXT, author TEXT);
+CREATE TABLE IF NOT EXISTS incidents(id INTEGER PRIMARY KEY AUTOINCREMENT, d TEXT, crop TEXT, text TEXT, author TEXT);
 CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, author TEXT, text TEXT);
 """
 
@@ -44,6 +45,10 @@ CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEX
 def init_db():
     with closing(sqlite3.connect(DB)) as c:
         c.executescript(SCHEMA)
+        for t in ("budgets", "expenses", "activities", "incidents"):
+            cols = [r[1] for r in c.execute(f"PRAGMA table_info({t})")]
+            if "author" not in cols:
+                c.execute(f"ALTER TABLE {t} ADD COLUMN author TEXT")
         c.commit()
 
 
@@ -65,6 +70,10 @@ def get(k, default=""):
 
 def put(k, v):
     run("INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, str(v)))
+
+
+def me():
+    return (st.session_state.get("name") or "").strip() or "Anonyme"
 
 
 def total(table, where="", args=()):
@@ -213,10 +222,11 @@ def page_cultures():
         k = c2.selectbox("Culture", list(CR), format_func=CR.get)
         t = c3.text_input("Description (pluie, ravageurs, panne…)")
         if st.form_submit_button("Ajouter") and t.strip():
-            run("INSERT INTO incidents(d,crop,text) VALUES(?,?,?)", (d.isoformat(), k, t.strip()))
+            run("INSERT INTO incidents(d,crop,text,author) VALUES(?,?,?,?)", (d.isoformat(), k, t.strip(), me()))
             st.rerun()
-    r = rows("SELECT id,d,crop,text FROM incidents ORDER BY d DESC,id DESC")
-    df = pd.DataFrame([(i, fdate(d), CR.get(c, c), t) for i, d, c, t in r], columns=["N°", "Date", "Culture", "Imprévu"])
+    r = rows("SELECT id,d,crop,text,author FROM incidents ORDER BY d DESC,id DESC")
+    df = pd.DataFrame([(i, fdate(d), CR.get(c, c), t, au or "—") for i, d, c, t, au in r],
+                      columns=["N°", "Date", "Culture", "Imprévu", "Saisi par"])
     table_with_delete("incidents", df, "inc")
     cult = [[CR[k], fdate(get(f"sow_{k}")), harvest(k).strftime("%d/%m/%Y") if harvest(k) else "—"] for k in CR]
     pdf_button("PDF cultures et imprévus", "cultures", "Cultures et imprévus", ["Culture", "Semis", "Récolte probable"],
@@ -239,11 +249,11 @@ def page_budget():
         amt = c3.number_input("Montant (FCFA)", 0, step=500)
         note = c4.text_input("Note")
         if st.form_submit_button("Ajouter le budget") and amt > 0:
-            run("INSERT INTO budgets(d,crop,amount,note) VALUES(?,?,?,?)", (d.isoformat(), k, amt, note.strip()))
+            run("INSERT INTO budgets(d,crop,amount,note,author) VALUES(?,?,?,?,?)", (d.isoformat(), k, amt, note.strip(), me()))
             st.rerun()
-    r = rows("SELECT id,d,crop,amount,note FROM budgets ORDER BY d DESC,id DESC")
-    dfb = pd.DataFrame([(i, fdate(d), CROP_ALL.get(c, c), money(a), n) for i, d, c, a, n in r],
-                       columns=["N°", "Date", "Affecté à", "Montant", "Note"])
+    r = rows("SELECT id,d,crop,amount,note,author FROM budgets ORDER BY d DESC,id DESC")
+    dfb = pd.DataFrame([(i, fdate(d), CROP_ALL.get(c, c), money(a), n, au or "—") for i, d, c, a, n, au in r],
+                       columns=["N°", "Date", "Affecté à", "Montant", "Note", "Saisi par"])
     table_with_delete("budgets", dfb, "bud")
 
     st.subheader("Nouvelle dépense")
@@ -256,16 +266,16 @@ def page_budget():
         amt = c4.number_input("Montant (FCFA)", 0, step=500, key="ea")
         lab = c5.text_input("Libellé")
         if st.form_submit_button("Ajouter la dépense") and amt > 0:
-            run("INSERT INTO expenses(d,crop,cat,label,amount) VALUES(?,?,?,?,?)",
-                (d.isoformat(), k, cat, lab.strip(), amt))
+            run("INSERT INTO expenses(d,crop,cat,label,amount,author) VALUES(?,?,?,?,?,?)",
+                (d.isoformat(), k, cat, lab.strip(), amt, me()))
             st.rerun()
-    r = rows("SELECT id,d,crop,cat,label,amount FROM expenses ORDER BY d DESC,id DESC")
-    dfe = pd.DataFrame([(i, fdate(d), CROP_ALL.get(c, c), ct, lb, money(a)) for i, d, c, ct, lb, a in r],
-                       columns=["N°", "Date", "Culture", "Catégorie", "Libellé", "Montant"])
+    r = rows("SELECT id,d,crop,cat,label,amount,author FROM expenses ORDER BY d DESC,id DESC")
+    dfe = pd.DataFrame([(i, fdate(d), CROP_ALL.get(c, c), ct, lb, money(a), au or "—") for i, d, c, ct, lb, a, au in r],
+                       columns=["N°", "Date", "Culture", "Catégorie", "Libellé", "Montant", "Saisi par"])
     table_with_delete("expenses", dfe, "exp")
     foot = f"Budget total : {money(tb)} · Dépenses : {money(te)} · Solde : {money(tb - te)}"
     pdf_button("PDF des dépenses", "depenses", "Dépenses",
-               ["Date", "Culture", "Catégorie", "Libellé", "Montant"], dfe.drop(columns="N°").values.tolist(), foot)
+               ["Date", "Culture", "Catégorie", "Libellé", "Montant", "Saisi par"], dfe.drop(columns="N°").values.tolist(), foot)
 
 
 def page_activites():
@@ -276,12 +286,13 @@ def page_activites():
         k = c2.selectbox("Culture", list(CR), format_func=CR.get)
         t = c3.text_input("Ce qui a été fait (semis, désherbage, arrosage…)")
         if st.form_submit_button("Ajouter") and t.strip():
-            run("INSERT INTO activities(d,crop,text) VALUES(?,?,?)", (d.isoformat(), k, t.strip()))
+            run("INSERT INTO activities(d,crop,text,author) VALUES(?,?,?,?)", (d.isoformat(), k, t.strip(), me()))
             st.rerun()
-    r = rows("SELECT id,d,crop,text FROM activities ORDER BY d DESC,id DESC")
-    df = pd.DataFrame([(i, fdate(d), CR.get(c, c), t) for i, d, c, t in r], columns=["N°", "Date", "Culture", "Activité"])
+    r = rows("SELECT id,d,crop,text,author FROM activities ORDER BY d DESC,id DESC")
+    df = pd.DataFrame([(i, fdate(d), CR.get(c, c), t, au or "—") for i, d, c, t, au in r],
+                      columns=["N°", "Date", "Culture", "Activité", "Saisi par"])
     table_with_delete("activities", df, "act")
-    pdf_button("PDF du journal", "activites", "Journal des activités", ["Date", "Culture", "Activité"],
+    pdf_button("PDF du journal", "activites", "Journal des activités", ["Date", "Culture", "Activité", "Saisi par"],
                df.drop(columns="N°").values.tolist())
 
 
@@ -292,23 +303,24 @@ def page_rapports():
     ref = c2.date_input("Date de référence", date.today(), format="DD/MM/YYYY")
     s, e = period(kind, ref)
     st.caption(f"Du {s:%d/%m/%Y} au {e:%d/%m/%Y}")
-    a = rows("SELECT d,crop,text FROM activities WHERE d BETWEEN ? AND ? ORDER BY d", (s.isoformat(), e.isoformat()))
-    x = rows("SELECT d,crop,cat,label,amount FROM expenses WHERE d BETWEEN ? AND ? ORDER BY d", (s.isoformat(), e.isoformat()))
-    i = rows("SELECT d,crop,text FROM incidents WHERE d BETWEEN ? AND ? ORDER BY d", (s.isoformat(), e.isoformat()))
+    a = rows("SELECT d,crop,text,author FROM activities WHERE d BETWEEN ? AND ? ORDER BY d", (s.isoformat(), e.isoformat()))
+    x = rows("SELECT d,crop,cat,label,amount,author FROM expenses WHERE d BETWEEN ? AND ? ORDER BY d", (s.isoformat(), e.isoformat()))
+    i = rows("SELECT d,crop,text,author FROM incidents WHERE d BETWEEN ? AND ? ORDER BY d", (s.isoformat(), e.isoformat()))
     spent = sum(r[4] for r in x)
     m1, m2, m3 = st.columns(3)
     m1.metric("Activités", len(a))
     m2.metric("Dépenses", money(spent))
     m3.metric("Imprévus", len(i))
-    data = ([["Activité", fdate(d), CR.get(c, c), t] for d, c, t in a]
-            + [["Dépense", fdate(d), CROP_ALL.get(c, c), f"{ct} {lb} : {money(am)}".replace("  ", " ")] for d, c, ct, lb, am in x]
-            + [["Imprévu", fdate(d), CR.get(c, c), t] for d, c, t in i])
+    data = ([["Activité", fdate(d), CR.get(c, c), t, au or "—"] for d, c, t, au in a]
+            + [["Dépense", fdate(d), CROP_ALL.get(c, c), f"{ct} {lb} : {money(am)}".replace("  ", " "), au or "—"]
+               for d, c, ct, lb, am, au in x]
+            + [["Imprévu", fdate(d), CR.get(c, c), t, au or "—"] for d, c, t, au in i])
     if data:
-        st.dataframe(pd.DataFrame(data, columns=["Type", "Date", "Culture", "Détail"]), hide_index=True, width="stretch")
+        st.dataframe(pd.DataFrame(data, columns=["Type", "Date", "Culture", "Détail", "Saisi par"]), hide_index=True, width="stretch")
     else:
         st.info("Rien à signaler sur cette période.")
     pdf_button("PDF du rapport", "rapport", f"Rapport {kind.lower()} du {s:%d/%m/%Y} au {e:%d/%m/%Y}",
-               ["Type", "Date", "Culture", "Détail"], data, f"Dépenses de la période : {money(spent)}")
+               ["Type", "Date", "Culture", "Détail", "Saisi par"], data, f"Dépenses de la période : {money(spent)}")
 
 
 @st.fragment(run_every=5)
@@ -356,6 +368,21 @@ init_db()
 if "seen" not in st.session_state:
     st.session_state.seen = rows("SELECT COALESCE(MAX(id),0) FROM messages")[0][0]
 
+try:
+    ACCESS_CODE = str(st.secrets.get("ACCESS_CODE", ""))
+except Exception:
+    ACCESS_CODE = ""
+if ACCESS_CODE and not st.session_state.get("auth"):
+    st.markdown(f'<div style="display:flex;align-items:center;gap:10px">{LOGO}<b style="font-size:26px;'
+                f'color:#2f7d32">SA-TH</b></div>', unsafe_allow_html=True)
+    pw = st.text_input("Code d'accès de la structure", type="password")
+    if pw:
+        if hmac.compare_digest(pw.encode(), ACCESS_CODE.encode()):
+            st.session_state.auth = True
+            st.rerun()
+        st.error("Code incorrect.")
+    st.stop()
+
 PAGES = {"dashboard": ("🏠 Tableau de bord", page_dashboard), "cultures": ("🌿 Cultures", page_cultures),
          "budget": ("💰 Budget & dépenses", page_budget), "activites": ("📝 Activités", page_activites),
          "rapports": ("📊 Rapports", page_rapports), "discussion": ("💬 Discussion", page_discussion),
@@ -366,6 +393,8 @@ with st.sidebar:
                 f'color:#2f7d32">SA-TH</b><br><small>Suivi agricole · Gombo & Patate douce</small></div></div>',
                 unsafe_allow_html=True)
     st.text_input("Votre nom", key="name")
+    if not st.session_state.get("name"):
+        st.caption("⚠️ Indiquez votre nom : il sera associé à ce que vous saisissez.")
     nb_alerts, nb_msgs = len(alerts()), unread()
 
     def label(k):
