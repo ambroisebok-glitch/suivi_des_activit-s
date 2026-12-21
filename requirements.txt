@@ -1,3 +1,5 @@
 streamlit>=1.50
 pandas
 reportlab
+pillow
+psycopg2-binary
