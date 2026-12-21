@@ -420,7 +420,10 @@ def page_rapports():
     u = st.session_state.get("user")
     if u and C.smtp_ready() and st.button("📧 Me l'envoyer par e-mail", key=f"mailme_{pid}"):
         sent, errs = C.send_report(kind, ref, [u["email"]], [pid], skip_empty=False)
-        st.success(f"Rapport envoyé à {u['email']}.") if sent else st.error("Envoi impossible : " + "; ".join(errs))
+        if sent:
+            st.success(f"Rapport envoyé à {u['email']}.")
+        else:
+            st.error("Envoi impossible : " + "; ".join(errs))
 
 
 def page_projets():
@@ -570,9 +573,12 @@ def page_membres():
                [x["email"] for x in ms if who == "Tous les membres" or kind.lower() in x["freq"].split(",")])
         pids = [PID()] if scope == "Projet en cours" else None
         sent, errs = C.send_report(kind, ref, rec, pids, skip_empty=False)
-        st.success(f"{sent} e-mail(s) envoyé(s).") if sent else st.error("Aucun envoi : " + "; ".join(errs))
-        for e in errs if sent else []:
-            st.warning(e)
+        if sent:
+            st.success(f"{sent} e-mail(s) envoyé(s).")
+            for e in errs:
+                st.warning(e)
+        else:
+            st.error("Aucun envoi : " + "; ".join(errs))
     if st.button("Lancer l'envoi des rapports automatiques dus", disabled=not C.smtp_ready(), key="snd_due"):
         for line in C.send_due_reports():
             st.write("• " + line)
