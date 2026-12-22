@@ -1,5 +1,6 @@
 """SA-TH : plateforme de suivi agricole (gombo et patate douce)."""
 import hmac
+import html
 import os
 import threading
 from datetime import date, datetime
@@ -42,12 +43,59 @@ LOGO = ('<svg width="46" height="46" viewBox="0 0 64 64"><circle cx="32" cy="32"
         '<path d="M32 34C32 22 22 16 12 18c0 11 8 17 20 16z" fill="#b6e388"/>'
         '<path d="M32 28c0-10 8-16 20-14 0 11-8 17-20 14z" fill="#e3f7c6"/>'
         '<circle cx="48" cy="14" r="5" fill="#f7c948"/></svg>')
+THEME_CSS = """<style>
+:root{--g:#2f7d32;--gd:#1f5a23;--gs:#e3f1dc;--bg:#f4f8ef;--earth:#7a4e2a;--sun:#f7c948;--line:#dbe6d2;--tx:#1f2d1a;--mu:#6b7c63}
+.stApp{background:var(--bg)}
+[data-testid=stHeader]{background:transparent}
+footer,[data-testid=stToolbar] [data-testid=stAppDeployButton]{visibility:hidden}
+.block-container{padding-top:1rem;max-width:1220px}
+h1{font-size:1.75rem!important;font-weight:750!important;color:var(--tx)!important;letter-spacing:-.01em}
+h2,h3{color:var(--gd)!important;font-weight:700!important}
+[data-testid=stVerticalBlockBorderWrapper]{background:#fff;border:1px solid var(--line)!important;border-radius:16px!important;box-shadow:0 1px 3px rgba(31,45,26,.05)}
+[data-testid=stForm]{background:#fff;border:1px solid var(--line)!important;border-radius:16px!important;box-shadow:0 1px 3px rgba(31,45,26,.05)}
+[data-testid=stMetricLabel]{color:var(--mu)} [data-testid=stMetricValue]{color:var(--gd);font-weight:750;font-size:1.55rem}
+[data-testid=stMetricValue] div{white-space:normal!important;overflow:visible!important;text-overflow:clip!important}
+[data-testid=stSidebar] [data-testid=stVerticalBlock]{gap:.4rem}
+[data-testid=stExpander]{background:#fff;border:1px solid var(--line)!important;border-radius:14px!important}
+[data-testid=stDataFrame]{border-radius:12px;overflow:hidden}
+[data-testid=stBaseButton-primary]{background:var(--g);border-color:var(--g);border-radius:10px}
+[data-testid=stBaseButton-secondary]{border-radius:10px;border-color:var(--line)}
+[data-testid=stSidebar]{background:#fff;border-right:1px solid var(--line)}
+[data-testid=stSidebar] .block-container,[data-testid=stSidebarUserContent]{padding-top:1rem}
+[data-testid=stSidebar] [data-testid=stBaseButton-tertiary],[data-testid=stSidebar] [data-testid=stBaseButton-primary]{justify-content:flex-start;text-align:left;border-radius:10px;padding:.42rem .7rem;min-height:2.4rem;border:0}
+[data-testid=stSidebar] [data-testid=stBaseButton-tertiary]{color:#44543d;font-weight:500;background:transparent}
+[data-testid=stSidebar] [data-testid=stBaseButton-tertiary]:hover{background:#f0f6ea;color:var(--gd)}
+[data-testid=stSidebar] [data-testid=stBaseButton-primary]{background:var(--gs);color:var(--gd);font-weight:700}
+[data-testid=stSidebar] button div{justify-content:flex-start;text-align:left}
+.navsec{font-size:.7rem;letter-spacing:.09em;color:#8a9a82;font-weight:700;padding:.9rem 0 .45rem .5rem}
+.topbar{display:flex;justify-content:space-between;align-items:center;margin-bottom:.6rem;color:var(--mu);font-size:.9rem}
+.topbar b{color:var(--tx)} .topbar .sep{margin:0 .35rem;opacity:.5}
+.chip{display:inline-block;background:#fff;border:1px solid var(--line);border-radius:20px;padding:.18rem .7rem;margin-left:.4rem;color:var(--tx);font-size:.82rem}
+.chip.alert{background:#fff4dc;border-color:#f1d79a}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:.7rem;margin:.2rem 0 .6rem}
+.kpi{background:#fff;border:1px solid var(--line);border-radius:16px;padding:.8rem 1rem;box-shadow:0 1px 3px rgba(31,45,26,.05)}
+.kpi span{display:block;color:var(--mu);font-size:.85rem}
+.kpi b{display:block;color:var(--gd);font-size:1.4rem;font-weight:750;line-height:1.3}
+.kpi small{color:var(--mu)}
+.hello{font-size:1.9rem;font-weight:800;color:var(--tx);margin:0;letter-spacing:-.02em}
+.sub{color:var(--mu);margin:.1rem 0 .8rem}
+.cardtitle{font-weight:700;color:var(--tx);font-size:1rem;margin-bottom:.1rem}
+.cardsub{color:var(--mu);font-size:.82rem;margin-bottom:.4rem}
+.li{padding:.35rem 0;border-bottom:1px solid #eef3e9;font-size:.92rem} .li:last-child{border-bottom:0}
+.li small{color:var(--mu)}
+[data-testid=stProgress] > div > div > div > div{background-color:var(--g)}
+</style>"""
 MOBILE_CSS = """<style>
-.block-container{padding:1rem .8rem 4rem!important}
+.block-container{padding:.8rem .8rem 4rem!important}
 .stButton>button,.stDownloadButton>button,[data-testid=stFormSubmitButton]>button{width:100%;min-height:50px;font-size:17px}
 input,select,textarea{font-size:16px!important}
 [data-testid=stMetricValue]{font-size:1.4rem}
+.hello{font-size:1.5rem}
 </style>"""
+JOURS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
+MOIS = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre",
+        "novembre", "décembre"]
+COL = {"Gombo": "#2F7D32", "Patate douce": "#D9822B", "Commun aux deux cultures": "#8FB996", "Commun": "#8FB996"}
 
 
 # ---------- utilitaires d'interface ----------
@@ -75,8 +123,8 @@ def is_admin():
 
 
 def brand():
-    st.markdown(f'<div style="display:flex;align-items:center;gap:10px">{LOGO}<div><b style="font-size:24px;'
-                f'color:#2f7d32">SA-TH</b><br><small>Suivi agricole · Gombo & Patate douce</small></div></div>',
+    st.markdown(f'<div style="display:flex;align-items:center;gap:10px;padding-bottom:.8rem">{LOGO}<div style="line-height:1.15">'
+                f'<b style="font-size:24px;color:#2f7d32">SA-TH</b><br><small style="color:#6b7c63">Suivi agricole</small></div></div>',
                 unsafe_allow_html=True)
 
 
@@ -177,35 +225,122 @@ def login_gate():
 
 
 # ---------- pages ----------
+def kpis(items):
+    h = "".join(f'<div class="kpi"><span>{html.escape(a)}</span><b>{html.escape(b)}</b>'
+                f'{"<small>" + html.escape(c) + "</small>" if c else ""}</div>' for a, b, c in items)
+    st.markdown(f'<div class="kpis">{h}</div>', unsafe_allow_html=True)
+
+
+def expense_chart(pid, mode):
+    r = rows("SELECT d,crop,amount FROM expenses WHERE project=?", (pid,))
+    if not r:
+        st.caption("Aucune dépense enregistrée pour le moment.")
+        return
+    df = pd.DataFrame(r, columns=["d", "crop", "amount"])
+    df["d"] = pd.to_datetime(df["d"])
+    per = {"Jour": "D", "Semaine": "W", "Mois": "M"}[mode]
+    df["start"] = df["d"].dt.to_period(per).dt.start_time
+    pv = df.pivot_table(index="start", columns="crop", values="amount", aggfunc="sum", fill_value=0).sort_index()
+    pv = pv.tail({"Jour": 14, "Semaine": 12, "Mois": 12}[mode])
+    pv = pv.rename(columns=lambda c: EXP_CROPS.get(c, c))
+    st.bar_chart(pv, color=[COL.get(c, "#8FB996") for c in pv.columns], stack=True, height=280)
+
+
+def crop_card(pid, k):
+    h = C.harvest(pid, k)
+    sow = get(f"sow_{pid}_{k}")
+    with st.container(border=True):
+        st.markdown(f'<div class="cardtitle">🌱 {CR[k]}</div>', unsafe_allow_html=True)
+        if sow and h:
+            total = max((h - date.fromisoformat(sow)).days, 1)
+            el = (date.today() - date.fromisoformat(sow)).days
+            st.progress(min(max(el / total, 0.0), 1.0), text=f"Jour {max(el, 0)} sur {total}")
+            c1, c2, c3 = st.columns(3)
+            c1.caption("Semis")
+            c1.write(fdate(sow))
+            c2.caption("Récolte probable")
+            c2.write(h.strftime("%d/%m/%Y"))
+            c3.caption("Reste")
+            c3.write(f"{(h - date.today()).days} j")
+        else:
+            st.caption("Date de semis non renseignée : ouvrez « Cultures ».")
+        st.caption(f"Dépenses : {money(C.ptotal(pid, 'expenses', k))}")
+
+
 def page_dashboard():
     pid = PID()
     p = C.get_project(pid)
-    st.header(p["name"])
+    today = date.today()
+    prenom = me().split()[0] if me() != "Anonyme" else ""
+    st.markdown(f'<p class="hello">Bonjour{" " + html.escape(prenom) if prenom else ""} 👋</p>', unsafe_allow_html=True)
     meta = " · ".join(x for x in [p["site"], f"{fdate(p['start'])} → {fdate(p['end'])}"
                                   if (p["start"] or p["end"]) else ""] if x)
-    if meta:
-        st.caption(meta)
+    st.markdown(f'<p class="sub">{JOURS[today.weekday()].capitalize()} {today.day} {MOIS[today.month - 1]} {today.year}'
+                f' · {html.escape(p["name"])}{" · " + html.escape(meta) if meta else ""}</p>', unsafe_allow_html=True)
     if p["descr"]:
-        st.write(p["descr"])
+        st.caption(p["descr"])
+    for t in all_alerts():
+        st.warning(t, icon="🔔")
     tb, te = C.ptotal(pid, "budgets"), C.ptotal(pid, "expenses")
-    a, b, c = cols(3)
-    a.metric("Budget total", money(tb))
-    b.metric("Dépenses", money(te))
-    c.metric("Solde restant", money(tb - te))
+    cnt = lambda t: rows(f"SELECT COUNT(*) FROM {t} WHERE project=?", (pid,))[0][0]  # noqa: E731
+    kpis([("Budget total", money(tb), ""), ("Dépenses", money(te), f"{te / tb:.0%} du budget" if tb else ""),
+          ("Solde restant", money(tb - te), "dépassement" if tb - te < 0 else ""),
+          ("Activités · Photos", f"{cnt('activities')} · {cnt('photos')}", "")])
     if tb:
         st.progress(min(te / tb, 1.0), text=f"{te / tb:.0%} du budget utilisé")
     else:
         st.info("Commencez par saisir votre budget dans « Budget & dépenses ».")
-    for k, n in CR.items():
-        st.subheader(n)
-        h = C.harvest(pid, k)
-        c1, c2, c3, c4 = cols(4)
-        c1.metric("Semis", fdate(get(f"sow_{pid}_{k}")))
-        c2.metric("Récolte probable", h.strftime("%d/%m/%Y") if h else "—")
-        c3.metric("Jours restants", (h - date.today()).days if h else "—")
-        c4.metric("Dépenses", money(C.ptotal(pid, "expenses", k)))
-    cnt = lambda t: rows(f"SELECT COUNT(*) FROM {t} WHERE project=?", (pid,))[0][0]  # noqa: E731
-    st.caption(f"{cnt('activities')} activité(s) · {cnt('incidents')} imprévu(s) · {cnt('photos')} photo(s)")
+
+    left, right = cols([2, 1])
+    with left:
+        with st.container(border=True):
+            h1, h2 = st.columns([2, 1])
+            h1.markdown('<div class="cardtitle">Dépenses dans le temps</div><div class="cardsub">Par culture</div>',
+                        unsafe_allow_html=True)
+            mode = h2.segmented_control("Période", ["Jour", "Semaine", "Mois"], default="Semaine",
+                                        key=f"dash_mode_{pid}", label_visibility="collapsed") or "Semaine"
+            expense_chart(pid, mode)
+    with right:
+        with st.container(border=True):
+            st.markdown('<div class="cardtitle">Répartition par catégorie</div><div class="cardsub">Total des dépenses</div>',
+                        unsafe_allow_html=True)
+            cat = rows("SELECT cat, SUM(amount) FROM expenses WHERE project=? GROUP BY cat ORDER BY SUM(amount) DESC", (pid,))
+            if cat:
+                st.bar_chart(pd.DataFrame({"Montant": [float(v) for _, v in cat]}, index=[c or "Autre" for c, _ in cat]),
+                             horizontal=True, color="#2F7D32", height=280)
+            else:
+                st.caption("Aucune dépense enregistrée.")
+
+    c1, c2 = cols(2)
+    with c1:
+        crop_card(pid, "gombo")
+    with c2:
+        crop_card(pid, "patate")
+
+    a1, a2 = cols([1, 1])
+    with a1:
+        with st.container(border=True):
+            st.markdown('<div class="cardtitle">Activités récentes</div>', unsafe_allow_html=True)
+            ra = rows("SELECT d,crop,text,author FROM activities WHERE project=? ORDER BY d DESC,id DESC LIMIT 5", (pid,))
+            ri = rows("SELECT d,crop,text,author FROM incidents WHERE project=? ORDER BY d DESC,id DESC LIMIT 2", (pid,))
+            if not ra and not ri:
+                st.caption("Rien pour le moment.")
+            for d, c, t, au in ra:
+                st.markdown(f'<div class="li">{fdate(d)} · <b>{CR.get(c, c)}</b> · {html.escape(t)} '
+                            f'<small>({html.escape(au or "—")})</small></div>', unsafe_allow_html=True)
+            for d, c, t, au in ri:
+                st.markdown(f'<div class="li">⚠️ {fdate(d)} · <b>{CR.get(c, c)}</b> · {html.escape(t)}</div>',
+                            unsafe_allow_html=True)
+    with a2:
+        with st.container(border=True):
+            st.markdown('<div class="cardtitle">Dernières photos</div>', unsafe_allow_html=True)
+            ph = C.list_photos(pid)[:4]
+            if not ph:
+                st.caption("Aucune photo pour le moment.")
+            else:
+                th = C.photo_thumbs([x["id"] for x in ph])
+                for col, x in zip(st.columns(len(ph)), ph):
+                    col.image(th[x["id"]], caption=f"{C.photo_code(x['id'])} · {x['ident'] or '—'}")
 
 
 def page_cultures():
@@ -332,7 +467,8 @@ def page_photos():
             st.caption("Déjà utilisés : " + ", ".join(known))
         cap = st.text_input("Légende (facultatif)", key=f"ph_l_{pid}")
         t1, t2 = st.tabs(["📷 Prendre une photo", "🖼️ Importer depuis l'appareil"])
-        shot = t1.camera_input("Prendre une photo", key=f"cam_{n}")
+        use_cam = t1.toggle("Activer l'appareil photo", key=f"camon_{n}")
+        shot = t1.camera_input("Prendre une photo", key=f"cam_{n}") if use_cam else None
         files = t2.file_uploader("Choisir une ou plusieurs photos", type=["jpg", "jpeg", "png", "webp"],
                                  accept_multiple_files=True, key=f"up_{n}")
         if st.button("Enregistrer les photos", key=f"ph_save_{pid}"):
@@ -589,14 +725,24 @@ C.ensure_db()
 login_gate()
 if "seen" not in st.session_state:
     st.session_state.seen = rows("SELECT COALESCE(MAX(id),0) FROM messages")[0][0]
+st.markdown(THEME_CSS, unsafe_allow_html=True)
 if st.session_state.get("mobile"):
     st.markdown(MOBILE_CSS, unsafe_allow_html=True)
 
-PAGES = {"dashboard": ("🏠 Tableau de bord", page_dashboard), "cultures": ("🌿 Cultures", page_cultures),
-         "budget": ("💰 Budget & dépenses", page_budget), "activites": ("📝 Activités", page_activites),
-         "photos": ("📷 Photos", page_photos), "rapports": ("📊 Rapports", page_rapports),
-         "projets": ("📁 Projets", page_projets), "discussion": ("💬 Discussion", page_discussion),
-         "notifications": ("🔔 Notifications", page_notifications), "membres": ("👥 Membres & rapports", page_membres)}
+PAGES = {
+    "dashboard": ("Tableau de bord", ":material/home:", page_dashboard),
+    "projets": ("Projets", ":material/folder_open:", page_projets),
+    "cultures": ("Cultures", ":material/eco:", page_cultures),
+    "activites": ("Activités", ":material/edit_note:", page_activites),
+    "photos": ("Photos", ":material/photo_camera:", page_photos),
+    "budget": ("Budget & dépenses", ":material/payments:", page_budget),
+    "rapports": ("Rapports", ":material/bar_chart:", page_rapports),
+    "discussion": ("Discussion", ":material/forum:", page_discussion),
+    "notifications": ("Notifications", ":material/notifications:", page_notifications),
+    "membres": ("Membres & rapports", ":material/group:", page_membres),
+}
+NAV = [("PRINCIPAL", ["dashboard", "projets"]), ("TERRAIN", ["cultures", "activites", "photos"]),
+       ("FINANCES", ["budget", "rapports"]), ("ÉQUIPE", ["discussion", "notifications", "membres"])]
 
 nb_alerts, nb_msgs = len(all_alerts()), unread()
 
@@ -621,12 +767,34 @@ def project_picker():
     st.selectbox("📁 Projet en cours", ids, format_func=names.get, key="pid")
 
 
+def topbar(page):
+    p = C.get_project(PID())
+    chips = (f'<span class="chip alert">🔔 {nb_alerts}</span>' if nb_alerts else "") + \
+            f'<span class="chip">👤 {html.escape(me())}</span>'
+    st.markdown(f'<div class="topbar"><div>SA-TH<span class="sep">/</span>{html.escape(p["name"])}'
+                f'<span class="sep">/</span><b>{PAGES[page][0]}</b></div><div>{chips}</div></div>',
+                unsafe_allow_html=True)
+
+
+if "page" not in st.session_state or st.session_state.page not in PAGES:
+    st.session_state.page = "dashboard"
+
 with st.sidebar:
     brand()
+    if not st.session_state.get("mobile"):
+        project_picker()
+        for section, keys in NAV:
+            st.markdown(f'<div class="navsec">{section}</div>', unsafe_allow_html=True)
+            for k in keys:
+                if st.button(label(k), key=f"nav_{k}", icon=PAGES[k][1], width="stretch",
+                             type="primary" if st.session_state.page == k else "tertiary"):
+                    st.session_state.page = k
+                    st.rerun()
+    st.markdown('<div class="navsec">COMPTE</div>', unsafe_allow_html=True)
     u = st.session_state.get("user")
     if u:
         st.caption(f"👤 {u['name']} · {u['email']}")
-        if st.button("Se déconnecter"):
+        if st.button("Se déconnecter", icon=":material/logout:", type="tertiary", width="stretch"):
             for k_ in ("user", "otp_email", "auth"):
                 st.session_state.pop(k_, None)
             st.rerun()
@@ -635,9 +803,6 @@ with st.sidebar:
         if not st.session_state.get("name"):
             st.caption("⚠️ Indiquez votre nom : il sera associé à ce que vous saisissez.")
     st.toggle("📱 Mode mobile", key="mobile")
-    if not st.session_state.get("mobile"):
-        project_picker()
-        page = st.radio("Menu", list(PAGES), format_func=label, label_visibility="collapsed", key="nav_d")
     if not C.use_pg():
         with st.expander("Sauvegarde des données"):
             with open(C.DB, "rb") as f:
@@ -654,7 +819,11 @@ with st.sidebar:
 
 if st.session_state.get("mobile"):
     project_picker()
-    page = st.selectbox("Menu", list(PAGES), format_func=label, key="nav_m")
+    page = st.selectbox("Menu", list(PAGES), format_func=label, key="nav_m",
+                        index=list(PAGES).index(st.session_state.page))
+    st.session_state.page = page
+else:
+    page = st.session_state.page
 
 if C.smtp_ready() and not st.session_state.get("autosend"):
     st.session_state.autosend = True
@@ -672,4 +841,5 @@ for a_ in all_alerts():
         st.toast(a_, icon="🔔")
         shown.add(a_)
 
-PAGES[page][1]()
+topbar(page)
+PAGES[page][2]()
