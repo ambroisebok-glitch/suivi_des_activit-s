@@ -113,6 +113,7 @@ def ensure_db():
         f"CREATE TABLE IF NOT EXISTS messages(id {pk}, ts TEXT, author TEXT, text TEXT)",
         "CREATE TABLE IF NOT EXISTS members(email TEXT PRIMARY KEY, name TEXT, role TEXT, freq TEXT)",
         "CREATE TABLE IF NOT EXISTS logincodes(email TEXT PRIMARY KEY, code TEXT, expires TEXT, tries INTEGER, sent TEXT)",
+        "CREATE TABLE IF NOT EXISTS devices(token TEXT PRIMARY KEY, email TEXT, created TEXT, expires TEXT, last_used TEXT)",
     ):
         run(s_)
     for t in ("budgets", "expenses", "activities", "incidents"):
@@ -403,6 +404,7 @@ def upsert_member(email, name, role, freq):
 
 def delete_member(email):
     run("DELETE FROM members WHERE email=?", (norm(email),))
+    run("DELETE FROM devices WHERE email=?", (norm(email),))
 
 
 def is_admin(email):
@@ -491,6 +493,41 @@ def verify_code(email, code):
         run("DELETE FROM logincodes WHERE email=?", (email,))
         return True
     return False
+
+
+# ---------- appareils de confiance (« rester connecté ») ----------
+DEVICE_DAYS = 90
+
+
+def _thash(t):
+    return hashlib.sha256(f"tok|{t}|{os.environ.get('APP_SECRET', 'sath')}".encode()).hexdigest()
+
+
+def create_device_token(email, days=DEVICE_DAYS):
+    t = secrets.token_urlsafe(32)
+    now = _now()
+    run("DELETE FROM devices WHERE expires<?", (now.isoformat(),))
+    run("INSERT INTO devices(token,email,created,expires,last_used) VALUES(?,?,?,?,?)",
+        (_thash(t), norm(email), now.isoformat(), (now + timedelta(days=days)).isoformat(), now.isoformat()))
+    return t
+
+
+def check_device_token(t, days=DEVICE_DAYS):
+    """Retourne l'e-mail du membre si le jeton est valide (et prolonge sa durée), sinon None."""
+    if not t or len(t) < 20:
+        return None
+    r = rows("SELECT email,expires FROM devices WHERE token=?", (_thash(t),))
+    if not r or _now() > datetime.fromisoformat(r[0][1]) or not is_allowed(r[0][0]):
+        return None
+    now = _now()
+    run("UPDATE devices SET last_used=?, expires=? WHERE token=?",
+        (now.isoformat(), (now + timedelta(days=days)).isoformat(), _thash(t)))
+    return r[0][0]
+
+
+def revoke_device_token(t):
+    if t:
+        run("DELETE FROM devices WHERE token=?", (_thash(t),))
 
 
 # ---------- envoi des rapports ----------
