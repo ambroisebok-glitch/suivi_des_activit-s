@@ -1,12 +1,14 @@
 """SA-TH : plateforme de suivi agricole (gombo et patate douce)."""
 import hmac
 import html
+import json
 import os
 import threading
 from datetime import date, datetime
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 
 
 def _ua_mobile():
@@ -23,7 +25,7 @@ st.set_page_config(page_title="SA-TH · Suivi agricole", page_icon="🌱",
                    initial_sidebar_state="collapsed" if MOBILE_UA else "auto")
 
 for _k in ("DATABASE_URL", "SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASSWORD", "SMTP_FROM",
-           "ADMIN_EMAILS", "INITIAL_MEMBERS", "ACCESS_CODE", "APP_SECRET", "APP_URL"):
+           "ADMIN_EMAILS", "INITIAL_MEMBERS", "ACCESS_CODE", "APP_SECRET", "APP_URL", "PWA_ORIGIN"):
     try:
         if _k in st.secrets:
             os.environ.setdefault(_k, str(st.secrets[_k]))
@@ -154,15 +156,41 @@ def unread():
 
 
 # ---------- identification ----------
-def do_login(email):
+def bridge():
+    """Transmet le jeton « rester connecté » (ou l'oubli du jeton) à l'application installée qui entoure le site."""
+    msg = st.session_state.get("bridge_msg")
+    if msg:
+        origin = os.environ.get("PWA_ORIGIN", "*")
+        components.html("<script>try{window.top.postMessage(%s,%s)}catch(e){}</script>"
+                        % (json.dumps(msg), json.dumps(origin)), height=0)
+
+
+def set_user(email):
     st.session_state.user = {"email": email, "name": C.display_name(email), "admin": C.is_admin(email)}
+
+
+def do_login(email, remember=False):
+    set_user(email)
     st.session_state.pop("otp_email", None)
+    if remember:
+        t = C.create_device_token(email)
+        st.session_state.device_token = t
+        st.session_state.bridge_msg = {"type": "sath_token", "token": t}
     st.rerun()
 
 
 def login_gate():
     if st.session_state.get("user"):
         return
+    if C.enforcement_active():
+        t = st.query_params.get("t")
+        if t:
+            email = C.check_device_token(t)
+            if email:
+                set_user(email)
+                st.session_state.device_token = t
+                return
+    bridge()
     if not C.enforcement_active():
         code = os.environ.get("ACCESS_CODE", "")
         if code and not st.session_state.get("auth"):
@@ -197,10 +225,11 @@ def login_gate():
                     "(valable 10 minutes).")
             with st.form("check_code"):
                 code = st.text_input("Code reçu par e-mail")
+                remember = st.checkbox("Rester connecté sur cet appareil", value=True)
                 ok = st.form_submit_button("Valider")
             if ok:
                 if C.verify_code(pending, code):
-                    do_login(pending)
+                    do_login(pending, remember)
                 else:
                     st.error("Code invalide ou expiré.")
             if st.button("Changer d'adresse e-mail"):
@@ -215,10 +244,11 @@ def login_gate():
     with st.form("login_pw"):
         em = st.text_input("Adresse e-mail")
         pw = st.text_input("Code d'accès", type="password")
+        remember = st.checkbox("Rester connecté sur cet appareil", value=True)
         ok = st.form_submit_button("Se connecter")
     if ok:
         if C.is_allowed(em) and hmac.compare_digest(pw.encode(), code.encode()):
-            do_login(C.norm(em))
+            do_login(C.norm(em), remember)
         else:
             st.error("Adresse non autorisée ou code incorrect.")
     st.stop()
@@ -795,8 +825,10 @@ with st.sidebar:
     if u:
         st.caption(f"👤 {u['name']} · {u['email']}")
         if st.button("Se déconnecter", icon=":material/logout:", type="tertiary", width="stretch"):
-            for k_ in ("user", "otp_email", "auth"):
+            C.revoke_device_token(st.session_state.get("device_token"))
+            for k_ in ("user", "otp_email", "auth", "device_token"):
                 st.session_state.pop(k_, None)
+            st.session_state.bridge_msg = {"type": "sath_forget"}
             st.rerun()
     else:
         st.text_input("Votre nom", key="name")
@@ -843,3 +875,4 @@ for a_ in all_alerts():
 
 topbar(page)
 PAGES[page][2]()
+bridge()
