@@ -114,6 +114,7 @@ def ensure_db():
         "CREATE TABLE IF NOT EXISTS members(email TEXT PRIMARY KEY, name TEXT, role TEXT, freq TEXT)",
         "CREATE TABLE IF NOT EXISTS logincodes(email TEXT PRIMARY KEY, code TEXT, expires TEXT, tries INTEGER, sent TEXT)",
         "CREATE TABLE IF NOT EXISTS devices(token TEXT PRIMARY KEY, email TEXT, created TEXT, expires TEXT, last_used TEXT)",
+        f"CREATE TABLE IF NOT EXISTS users(email TEXT PRIMARY KEY, prenom TEXT, nom TEXT, pwd TEXT, photo {blob}, status TEXT, created TEXT, last_login TEXT, fails INTEGER, locked TEXT)",
     ):
         run(s_)
     for t in ("budgets", "expenses", "activities", "incidents"):
@@ -122,6 +123,10 @@ def ensure_db():
                 run(f"ALTER TABLE {t} ADD COLUMN IF NOT EXISTS {col} {typ}")
             elif col not in [r[1] for r in rows(f"PRAGMA table_info({t})")]:
                 run(f"ALTER TABLE {t} ADD COLUMN {col} {typ}")
+    if use_pg():
+        run("ALTER TABLE messages ADD COLUMN IF NOT EXISTS email TEXT")
+    elif "email" not in [r[1] for r in rows("PRAGMA table_info(messages)")]:
+        run("ALTER TABLE messages ADD COLUMN email TEXT")
     if not rows("SELECT id FROM projects LIMIT 1"):
         run("INSERT INTO projects(name,site,descr,d_start,d_end,status) VALUES(?,?,?,?,?,?)",
             ("Projet principal", "", "", "", "", "actif"))
@@ -412,17 +417,194 @@ def is_admin(email):
     return norm(email) in admin_emails() or bool(m and m["role"] == "admin")
 
 
-def is_allowed(email):
+def is_preauthorized(email):
+    """Adresse invitée par l'administrateur (ADMIN_EMAILS, INITIAL_MEMBERS ou liste des membres)."""
     return norm(email) in admin_emails() or get_member(email) is not None
 
 
+def is_allowed(email):
+    """Peut entrer : compte actif ET adresse présente dans la liste des membres."""
+    u = get_user(email)
+    return bool(u and u["status"] == "actif" and is_preauthorized(email))
+
+
 def display_name(email):
+    u = get_user(email)
+    if u and (u["prenom"] or u["nom"]):
+        return f"{u['prenom']} {u['nom']}".strip()
     m = get_member(email)
     return (m["name"] if m and m["name"] else norm(email).split("@")[0].replace(".", " ").title())
 
 
 def enforcement_active():
-    return bool(admin_emails()) or rows("SELECT COUNT(*) FROM members")[0][0] > 0
+    return (bool(admin_emails()) or rows("SELECT COUNT(*) FROM members")[0][0] > 0
+            or rows("SELECT COUNT(*) FROM users")[0][0] > 0)
+
+
+# ---------- comptes personnels ----------
+PWD_MIN = 8
+LOCK_MINUTES = 15
+MAX_FAILS = 5
+
+
+def hash_pw(pw, salt=None):
+    salt = salt or secrets.token_hex(16)
+    h = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), 200_000).hex()
+    return f"{salt}${h}"
+
+
+def check_pw(pw, stored):
+    try:
+        salt, h = stored.split("$")
+        return hmac.compare_digest(hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), 200_000).hex(), h)
+    except Exception:
+        return False
+
+
+def avatar_image(raw):
+    from PIL import Image, ImageOps
+    im = ImageOps.exif_transpose(Image.open(io.BytesIO(raw))).convert("RGB")
+    w, h = im.size
+    m = min(w, h)
+    im = im.crop(((w - m) // 2, (h - m) // 2, (w - m) // 2 + m, (h - m) // 2 + m)).resize((256, 256))
+    b = io.BytesIO()
+    im.save(b, "JPEG", quality=82, optimize=True)
+    return b.getvalue()
+
+
+def get_user(email):
+    r = rows("SELECT email,prenom,nom,status,created,last_login,locked,fails FROM users WHERE email=?", (norm(email),))
+    if not r:
+        return None
+    e, p, n, st_, c, ll, lk, f = r[0]
+    return {"email": e, "prenom": p or "", "nom": n or "", "status": st_ or "attente", "created": c or "",
+            "last_login": ll or "", "locked": lk or "", "fails": f or 0}
+
+
+def user_photo(email):
+    r = rows("SELECT photo FROM users WHERE email=?", (norm(email),))
+    return r[0][0] if r and r[0][0] else None
+
+
+def photos_by_email(emails):
+    emails = [norm(e) for e in set(emails) if e]
+    if not emails:
+        return {}
+    q = ",".join("?" * len(emails))
+    return {e: p for e, p in rows(f"SELECT email,photo FROM users WHERE email IN ({q}) AND photo IS NOT NULL", tuple(emails)) if p}
+
+
+def register_user(email, prenom, nom, password, photo=None):
+    """Crée un compte. Retourne « actif » (adresse invitée) ou « attente » (à approuver par un administrateur)."""
+    email = norm(email)
+    if get_user(email):
+        raise ValueError("compte existant")
+    status = "actif" if is_preauthorized(email) else "attente"
+    run("INSERT INTO users(email,prenom,nom,pwd,photo,status,created,fails) VALUES(?,?,?,?,?,?,?,?)",
+        (email, prenom.strip(), nom.strip(), hash_pw(password), avatar_image(photo) if photo else None,
+         status, _now().isoformat(), 0))
+    if status == "actif" and not get_member(email):
+        upsert_member(email, f"{prenom} {nom}".strip(), "admin" if email in admin_emails() else "membre", "semaine")
+    return status
+
+
+def login_user(email, password):
+    """Retourne « ok », « bad », « locked », « pending » ou « noaccess »."""
+    email = norm(email)
+    u = get_user(email)
+    if not u:
+        hash_pw(password or "x")  # temps de réponse comparable
+        return "bad"
+    if u["locked"] and _now() < datetime.fromisoformat(u["locked"]):
+        return "locked"
+    stored = rows("SELECT pwd FROM users WHERE email=?", (email,))[0][0]
+    if not check_pw(password or "", stored):
+        fails = u["fails"] + 1
+        if fails >= MAX_FAILS:
+            run("UPDATE users SET fails=0, locked=? WHERE email=?",
+                ((_now() + timedelta(minutes=LOCK_MINUTES)).isoformat(), email))
+            return "locked"
+        run("UPDATE users SET fails=? WHERE email=?", (fails, email))
+        return "bad"
+    if u["status"] != "actif":
+        return "pending"
+    if not is_preauthorized(email):
+        return "noaccess"
+    run("UPDATE users SET fails=0, locked=NULL, last_login=? WHERE email=?", (_now().isoformat(), email))
+    return "ok"
+
+
+def set_password(email, password):
+    run("UPDATE users SET pwd=?, fails=0, locked=NULL WHERE email=?", (hash_pw(password), norm(email)))
+
+
+def change_password(email, old, new):
+    r = rows("SELECT pwd FROM users WHERE email=?", (norm(email),))
+    if not r or not check_pw(old or "", r[0][0]):
+        return False
+    set_password(email, new)
+    return True
+
+
+def update_profile(email, prenom, nom, photo=None, remove_photo=False):
+    run("UPDATE users SET prenom=?, nom=? WHERE email=?", (prenom.strip(), nom.strip(), norm(email)))
+    if photo:
+        run("UPDATE users SET photo=? WHERE email=?", (avatar_image(photo), norm(email)))
+    elif remove_photo:
+        run("UPDATE users SET photo=NULL WHERE email=?", (norm(email),))
+    m = get_member(email)
+    if m:
+        upsert_member(email, f"{prenom} {nom}".strip(), m["role"], m["freq"])
+
+
+def pending_users():
+    return [{"email": e, "prenom": p or "", "nom": n or "", "created": c or ""}
+            for e, p, n, c in rows("SELECT email,prenom,nom,created FROM users WHERE status='attente' ORDER BY created")]
+
+
+def approve_user(email):
+    u = get_user(email)
+    if not u:
+        return
+    run("UPDATE users SET status='actif' WHERE email=?", (norm(email),))
+    upsert_member(email, f"{u['prenom']} {u['nom']}".strip(), "membre", "semaine")
+
+
+def reject_user(email):
+    run("DELETE FROM users WHERE email=? AND status='attente'", (norm(email),))
+
+
+def has_account(email):
+    return get_user(email) is not None
+
+
+def revoke_all_devices(email):
+    run("DELETE FROM devices WHERE email=?", (norm(email),))
+
+
+def notify_admins_new_user(email, prenom, nom):
+    if not smtp_ready():
+        return
+    dest = admin_emails() | {m["email"] for m in members() if m["role"] == "admin"}
+    corps = (f"{prenom} {nom} ({email}) demande l'accès à SA-TH.\n\n"
+             "Ouvrez « Membres & rapports » pour approuver ou refuser cette demande."
+             + (f"\n\n{os.environ['APP_URL']}" if os.environ.get("APP_URL") else ""))
+    for a in dest:
+        try:
+            send_mail(a, "SA-TH · Nouvelle demande de compte", corps)
+        except Exception:
+            pass
+
+
+def notify_user_approved(email):
+    if not smtp_ready():
+        return
+    try:
+        send_mail(norm(email), "SA-TH · Votre compte est approuvé",
+                  "Votre compte SA-TH a été approuvé : vous pouvez vous connecter avec votre adresse e-mail et votre mot de passe."
+                  + (f"\n\n{os.environ['APP_URL']}" if os.environ.get("APP_URL") else ""))
+    except Exception:
+        pass
 
 
 # ---------- e-mails ----------
@@ -459,10 +641,11 @@ def _hash(code, email):
     return hashlib.sha256(f"{code}|{email}|{os.environ.get('APP_SECRET', 'sath')}".encode()).hexdigest()
 
 
-def request_code(email):
-    """Envoie un code à 6 chiffres. Retourne sent | throttled | unknown | error."""
+def request_code(email, purpose="reset"):
+    """Envoie un code à 6 chiffres. purpose : « register » (nouvelle adresse) ou « reset » (compte existant).
+    Retourne sent | throttled | unknown | error."""
     email = norm(email)
-    if not is_allowed(email):
+    if not valid_email(email) or (purpose == "register") == bool(get_user(email)):
         return "unknown"
     r = rows("SELECT sent FROM logincodes WHERE email=?", (email,))
     if r and r[0][0] and (_now() - datetime.fromisoformat(r[0][0])).total_seconds() < 60:
@@ -472,8 +655,8 @@ def request_code(email):
         "code=excluded.code, expires=excluded.expires, tries=0, sent=excluded.sent",
         (email, _hash(code, email), (_now() + timedelta(minutes=10)).isoformat(), 0, _now().isoformat()))
     try:
-        send_mail(email, "SA-TH · Votre code de connexion",
-                  f"Votre code de connexion SA-TH : {code}\n\nIl est valable 10 minutes. "
+        send_mail(email, "SA-TH · Votre code de vérification",
+                  f"Votre code de vérification SA-TH : {code}\n\nIl est valable 10 minutes. "
                   "Si vous n'êtes pas à l'origine de cette demande, ignorez ce message.")
     except Exception:
         return "error"
