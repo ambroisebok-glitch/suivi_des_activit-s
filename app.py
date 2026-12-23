@@ -1,4 +1,5 @@
 """SA-TH : plateforme de suivi agricole (gombo et patate douce)."""
+import base64
 import hmac
 import html
 import json
@@ -157,21 +158,46 @@ def unread():
 
 # ---------- identification ----------
 def bridge():
-    """Transmet le jeton « rester connecté » (ou l'oubli du jeton) à l'application installée qui entoure le site."""
+    """Garde le jeton « rester connecté » : cookie du site (accès direct) et message à l'application installée."""
     msg = st.session_state.get("bridge_msg")
     if msg:
         origin = os.environ.get("PWA_ORIGIN", "*")
-        components.html("<script>try{window.top.postMessage(%s,%s)}catch(e){}</script>"
-                        % (json.dumps(msg), json.dumps(origin)), height=0)
+        code = ("<script>(function(){var m=%s,o=%s;try{if(m.type==='sath_token'){document.cookie='sath_t='+m.token+"
+                "'; max-age=7776000; path=/; Secure; SameSite=None';}else{document.cookie='sath_t=; max-age=0; path=/; "
+                "Secure; SameSite=None';}}catch(e){}try{window.top.postMessage(m,o)}catch(e){}})();</script>"
+                % (json.dumps(msg), json.dumps(origin)))
+        if hasattr(st, "iframe"):
+            st.iframe(code, height=1)
+        else:
+            components.html(code, height=0)
 
 
 def set_user(email):
     st.session_state.user = {"email": email, "name": C.display_name(email), "admin": C.is_admin(email)}
+    p = C.user_photo(email)
+    st.session_state.avatar_b64 = base64.b64encode(p).decode() if p else ""
 
 
-def do_login(email, remember=False):
+def avatar_html(size=30, email=None, name=None):
+    u = st.session_state.get("user") or {}
+    b64 = st.session_state.get("avatar_b64", "") if not email else ""
+    if email:
+        p = C.user_photo(email)
+        b64 = base64.b64encode(p).decode() if p else ""
+    name = name or u.get("name") or "?"
+    if b64:
+        return (f'<img src="data:image/jpeg;base64,{b64}" style="width:{size}px;height:{size}px;border-radius:50%;'
+                f'object-fit:cover;vertical-align:middle">')
+    ini = "".join(w[0] for w in name.split()[:2]).upper() or "?"
+    return (f'<span style="display:inline-flex;width:{size}px;height:{size}px;border-radius:50%;background:#2f7d32;'
+            f'color:#fff;align-items:center;justify-content:center;font-size:{int(size * .42)}px;font-weight:700;'
+            f'vertical-align:middle">{html.escape(ini)}</span>')
+
+
+def do_login(email, remember=True):
     set_user(email)
-    st.session_state.pop("otp_email", None)
+    for k in ("reg", "fg"):
+        st.session_state.pop(k, None)
     if remember:
         t = C.create_device_token(email)
         st.session_state.device_token = t
@@ -179,16 +205,154 @@ def do_login(email, remember=False):
     st.rerun()
 
 
+def _code_ok(email, code):
+    if C.smtp_ready():
+        return C.verify_code(email, code)
+    ac = os.environ.get("ACCESS_CODE", "")
+    return bool(ac) and hmac.compare_digest((code or "").strip().encode(), ac.encode())
+
+
+def _pw_problem(p1, p2):
+    if len(p1) < C.PWD_MIN:
+        return f"Le mot de passe doit contenir au moins {C.PWD_MIN} caractères."
+    if p1 != p2:
+        return "Les deux mots de passe ne correspondent pas."
+    return None
+
+
+def tab_login():
+    with st.form("login_form"):
+        em = st.text_input("Adresse e-mail")
+        pw = st.text_input("Mot de passe", type="password")
+        remember = st.checkbox("Rester connecté sur cet appareil", value=True)
+        ok = st.form_submit_button("Se connecter", type="primary")
+    if ok:
+        r = C.login_user(em, pw)
+        if r == "ok":
+            do_login(C.norm(em), remember)
+        elif r == "locked":
+            st.error(f"Trop d'essais. Réessayez dans {C.LOCK_MINUTES} minutes.")
+        elif r == "pending":
+            st.warning("Votre compte attend l'approbation d'un administrateur.")
+        elif r == "noaccess":
+            st.error("Votre accès a été retiré. Contactez l'administrateur.")
+        else:
+            st.error("Adresse ou mot de passe incorrect.")
+    with st.expander("Mot de passe oublié ?", expanded=bool(st.session_state.get("fg"))):
+        fg = st.session_state.get("fg")
+        if not C.smtp_ready():
+            st.caption("Demandez à un administrateur de vous aider : l'envoi d'e-mails n'est pas configuré.")
+        elif not fg:
+            with st.form("fg1"):
+                e2 = st.text_input("Adresse e-mail de votre compte")
+                go = st.form_submit_button("Recevoir un code")
+            if go and e2.strip():
+                if C.request_code(e2, "reset") == "error":
+                    st.error("Envoi impossible pour le moment. Contactez l'administrateur.")
+                else:
+                    st.session_state.fg = {"email": C.norm(e2)}
+                    st.rerun()
+        else:
+            st.info(f"Si un compte existe pour {fg['email']}, un code vient d'être envoyé (valable 10 minutes).")
+            with st.form("fg2"):
+                code = st.text_input("Code reçu par e-mail")
+                p1 = st.text_input("Nouveau mot de passe", type="password")
+                p2 = st.text_input("Confirmer le mot de passe", type="password")
+                go = st.form_submit_button("Changer le mot de passe")
+            if go:
+                pb = _pw_problem(p1, p2)
+                if pb:
+                    st.error(pb)
+                elif not C.verify_code(fg["email"], code):
+                    st.error("Code invalide ou expiré.")
+                else:
+                    C.set_password(fg["email"], p1)
+                    st.session_state.pop("fg", None)
+                    st.session_state.flash_login = "Mot de passe modifié. Vous pouvez vous connecter."
+                    st.rerun()
+            if st.button("Annuler", key="fg_cancel"):
+                st.session_state.pop("fg", None)
+                st.rerun()
+
+
+def tab_register():
+    reg = st.session_state.get("reg")
+    if not reg:
+        with st.form("reg1"):
+            c1, c2 = st.columns(2)
+            prenom = c1.text_input("Prénom")
+            nom = c2.text_input("Nom")
+            em = st.text_input("Adresse e-mail")
+            go = st.form_submit_button("Continuer", type="primary")
+        st.caption("Vous avez déjà un compte ? Utilisez l'onglet « Se connecter ».")
+        if go:
+            if not prenom.strip() or not nom.strip():
+                st.error("Indiquez votre prénom et votre nom.")
+            elif not C.valid_email(em):
+                st.error("Adresse e-mail invalide.")
+            elif not C.smtp_ready() and not os.environ.get("ACCESS_CODE"):
+                st.error("Configuration incomplète : l'envoi d'e-mails n'est pas configuré.")
+            elif C.smtp_ready() and C.request_code(em, "register") == "error":
+                st.error("Envoi impossible pour le moment. Contactez l'administrateur.")
+            else:
+                st.session_state.reg = {"prenom": prenom.strip(), "nom": nom.strip(), "email": C.norm(em)}
+                st.rerun()
+        return
+    if C.smtp_ready():
+        st.info(f"Si l'adresse {reg['email']} peut créer un compte, un code à 6 chiffres vient de lui être envoyé "
+                "(valable 10 minutes). Il ne vous sera demandé qu'une seule fois.")
+    else:
+        st.info("Saisissez le code d'invitation donné par l'administrateur.")
+    with st.form("reg2"):
+        code = st.text_input("Code de vérification" if C.smtp_ready() else "Code d'invitation")
+        p1 = st.text_input("Choisissez votre mot de passe", type="password", help=f"{C.PWD_MIN} caractères minimum")
+        p2 = st.text_input("Confirmez le mot de passe", type="password")
+        photo = st.file_uploader("Photo de profil (facultatif)", type=["jpg", "jpeg", "png", "webp"])
+        remember = st.checkbox("Rester connecté sur cet appareil", value=True)
+        ok = st.form_submit_button("Créer mon compte", type="primary")
+    if st.button("Modifier mes informations", key="reg_back"):
+        st.session_state.pop("reg", None)
+        st.rerun()
+    if ok:
+        pb = _pw_problem(p1, p2)
+        if pb:
+            st.error(pb)
+        elif not _code_ok(reg["email"], code):
+            st.error("Code invalide ou expiré.")
+        else:
+            try:
+                status = C.register_user(reg["email"], reg["prenom"], reg["nom"], p1, photo.getvalue() if photo else None)
+            except ValueError:
+                st.error("Un compte existe déjà avec cette adresse : utilisez « Se connecter ».")
+            except Exception:
+                st.error("La photo n'a pas pu être lue. Essayez une autre image ou continuez sans photo.")
+            else:
+                if status == "actif":
+                    do_login(reg["email"], remember)
+                else:
+                    C.notify_admins_new_user(reg["email"], reg["prenom"], reg["nom"])
+                    st.session_state.pop("reg", None)
+                    st.session_state.flash_login = ("Votre compte est créé. Un administrateur doit maintenant "
+                                                    "l'approuver ; vous serez prévenu par e-mail.")
+                    st.rerun()
+
+
 def login_gate():
     if st.session_state.get("user"):
         return
     if C.enforcement_active():
         t = st.query_params.get("t")
+        if not t:
+            try:
+                t = st.context.cookies.get("sath_t")
+            except Exception:
+                t = None
         if t:
             email = C.check_device_token(t)
             if email:
                 set_user(email)
                 st.session_state.device_token = t
+                st.session_state.bridge_msg = {"type": "sath_token", "token": t}
                 return
     bridge()
     if not C.enforcement_active():
@@ -207,50 +371,13 @@ def login_gate():
             st.stop()
         return
     brand()
-    st.subheader("Connexion")
-    if C.smtp_ready():
-        pending = st.session_state.get("otp_email")
-        if not pending:
-            with st.form("ask_code"):
-                em = st.text_input("Adresse e-mail")
-                go = st.form_submit_button("Recevoir mon code par e-mail")
-            if go and em.strip():
-                if C.request_code(em) == "error":
-                    st.error("Envoi impossible pour le moment. Contactez l'administrateur.")
-                else:
-                    st.session_state.otp_email = C.norm(em)
-                    st.rerun()
-        else:
-            st.info(f"Si l'adresse {pending} est autorisée, un code à 6 chiffres vient de lui être envoyé "
-                    "(valable 10 minutes).")
-            with st.form("check_code"):
-                code = st.text_input("Code reçu par e-mail")
-                remember = st.checkbox("Rester connecté sur cet appareil", value=True)
-                ok = st.form_submit_button("Valider")
-            if ok:
-                if C.verify_code(pending, code):
-                    do_login(pending, remember)
-                else:
-                    st.error("Code invalide ou expiré.")
-            if st.button("Changer d'adresse e-mail"):
-                st.session_state.pop("otp_email", None)
-                st.rerun()
-        st.stop()
-    code = os.environ.get("ACCESS_CODE", "")
-    if not code:
-        st.error("Configuration incomplète : ajoutez SMTP_HOST, SMTP_USER et SMTP_PASSWORD "
-                 "(ou ACCESS_CODE) dans les Secrets.")
-        st.stop()
-    with st.form("login_pw"):
-        em = st.text_input("Adresse e-mail")
-        pw = st.text_input("Code d'accès", type="password")
-        remember = st.checkbox("Rester connecté sur cet appareil", value=True)
-        ok = st.form_submit_button("Se connecter")
-    if ok:
-        if C.is_allowed(em) and hmac.compare_digest(pw.encode(), code.encode()):
-            do_login(C.norm(em), remember)
-        else:
-            st.error("Adresse non autorisée ou code incorrect.")
+    if st.session_state.get("flash_login"):
+        st.success(st.session_state.pop("flash_login"))
+    t1, t2 = st.tabs(["Se connecter", "Créer un compte"])
+    with t1:
+        tab_login()
+    with t2:
+        tab_register()
     st.stop()
 
 
@@ -642,13 +769,15 @@ def page_projets():
 
 @st.fragment(run_every=5)
 def chat_box():
-    msgs = rows("SELECT id,ts,author,text FROM messages ORDER BY id DESC LIMIT 100")[::-1]
+    msgs = rows("SELECT id,ts,author,text,email FROM messages ORDER BY id DESC LIMIT 100")[::-1]
+    av = C.photos_by_email([m[4] for m in msgs])
     with st.container(height=420):
         if not msgs:
             st.caption("Aucun message pour le moment.")
-        for _, ts, au, tx in msgs:
+        for _, ts, au, tx, em in msgs:
             mine = au == me()
-            with st.chat_message("user" if mine else "assistant", avatar="🧑‍🌾" if mine else "🌱"):
+            with st.chat_message("user" if mine else "assistant",
+                                 avatar=av.get(C.norm(em)) or ("🧑‍🌾" if mine else "🌱")):
                 st.markdown(f"**{au}** · {ts}")
                 st.write(tx)
     if msgs:
@@ -662,8 +791,9 @@ def page_discussion():
     chat_box()
     msg = st.chat_input("Écrire un message…")
     if msg and msg.strip():
-        run("INSERT INTO messages(ts,author,text) VALUES(?,?,?)",
-            (datetime.now().strftime("%d/%m %H:%M"), me(), msg.strip()))
+        run("INSERT INTO messages(ts,author,text,email) VALUES(?,?,?,?)",
+            (datetime.now().strftime("%d/%m %H:%M"), me(), msg.strip(),
+             (st.session_state.get("user") or {}).get("email", "")))
         st.rerun()
 
 
@@ -679,6 +809,64 @@ def page_notifications():
         st.success("Aucune alerte pour le moment. Vous serez prévenu avant les récoltes et en cas de dépassement de budget.")
 
 
+def page_profil():
+    st.header("Mon profil")
+    u = st.session_state.get("user")
+    usr = C.get_user(u["email"]) if u else None
+    if not usr:
+        st.info("Les profils sont disponibles quand l'identification par compte est activée.")
+        return
+    st.markdown(f'<div style="display:flex;align-items:center;gap:14px;margin-bottom:.6rem">{avatar_html(84)}'
+                f'<div><b style="font-size:1.2rem">{html.escape(u["name"])}</b><br>'
+                f'<span style="color:#6b7c63">{html.escape(u["email"])}</span></div></div>', unsafe_allow_html=True)
+    with st.form("form_profile"):
+        c1, c2 = cols(2)
+        prenom = c1.text_input("Prénom", usr["prenom"])
+        nom = c2.text_input("Nom", usr["nom"])
+        photo = st.file_uploader("Nouvelle photo de profil", type=["jpg", "jpeg", "png", "webp"])
+        rm = st.checkbox("Supprimer ma photo actuelle")
+        if st.form_submit_button("Enregistrer le profil", type="primary"):
+            if not prenom.strip() or not nom.strip():
+                st.error("Indiquez votre prénom et votre nom.")
+            else:
+                try:
+                    C.update_profile(u["email"], prenom, nom, photo.getvalue() if photo else None, rm)
+                except Exception:
+                    st.error("La photo n'a pas pu être lue.")
+                else:
+                    set_user(u["email"])
+                    st.rerun()
+    st.subheader("Mes rapports par e-mail")
+    m = C.get_member(u["email"]) or {"role": "admin" if u["admin"] else "membre", "freq": ""}
+    with st.form("form_me_reports"):
+        fr = st.multiselect("Je souhaite recevoir", list(FREQS), format_func=FREQS.get,
+                            default=[f for f in m["freq"].split(",") if f in FREQS])
+        if st.form_submit_button("Enregistrer mes rapports"):
+            C.upsert_member(u["email"], u["name"], m["role"], ",".join(fr))
+            st.success("Préférences enregistrées.")
+    st.subheader("Changer mon mot de passe")
+    with st.form("form_pwd", clear_on_submit=True):
+        old = st.text_input("Mot de passe actuel", type="password")
+        p1 = st.text_input("Nouveau mot de passe", type="password", help=f"{C.PWD_MIN} caractères minimum")
+        p2 = st.text_input("Confirmer le nouveau mot de passe", type="password")
+        if st.form_submit_button("Changer le mot de passe"):
+            pb = _pw_problem(p1, p2)
+            if pb:
+                st.error(pb)
+            elif not C.change_password(u["email"], old, p1):
+                st.error("Le mot de passe actuel est incorrect.")
+            else:
+                st.success("Mot de passe modifié.")
+    st.subheader("Sécurité")
+    st.caption("Déconnecte tous vos appareils, y compris celui-ci : le code sera redemandé partout.")
+    if st.button("Déconnecter tous mes appareils", key="logout_all"):
+        C.revoke_all_devices(u["email"])
+        for k_ in ("user", "device_token", "avatar_b64"):
+            st.session_state.pop(k_, None)
+        st.session_state.bridge_msg = {"type": "sath_forget"}
+        st.rerun()
+
+
 def page_membres():
     st.header("Membres et rapports par e-mail")
     a, b, c = cols(3)
@@ -688,23 +876,30 @@ def page_membres():
     u = st.session_state.get("user")
     if not u:
         st.info("L'identification n'est pas activée. Ajoutez ADMIN_EMAILS (et INITIAL_MEMBERS) dans les Secrets "
-                "pour que chaque membre s'identifie avec son adresse e-mail (voir le README).")
+                "pour que chaque membre crée son compte (voir le README).")
+        return
+    if not u["admin"]:
+        st.info("Cette page est réservée aux administrateurs. Vos rapports se règlent dans « Mon profil ».")
         return
     if not C.smtp_ready():
         st.warning("Les e-mails ne partiront qu'après l'ajout de SMTP_HOST, SMTP_USER et SMTP_PASSWORD dans les Secrets.")
-    st.subheader("Mon compte")
-    m = C.get_member(u["email"]) or {"name": "", "role": "admin" if u["admin"] else "membre", "freq": ""}
-    with st.form("form_me"):
-        name = st.text_input("Nom affiché", u["name"])
-        fr = st.multiselect("Je souhaite recevoir par e-mail", list(FREQS), format_func=FREQS.get,
-                            default=[f for f in m["freq"].split(",") if f in FREQS])
-        if st.form_submit_button("Enregistrer"):
-            C.upsert_member(u["email"], name, m["role"], ",".join(fr))
-            st.session_state.user["name"] = name.strip() or u["name"]
-            st.rerun()
-    if not u["admin"]:
-        return
+    pend = C.pending_users()
+    if pend:
+        st.subheader(f"Demandes de compte en attente ({len(pend)})")
+        for p in pend:
+            with st.container(border=True):
+                c1, c2, c3 = cols([3, 1, 1])
+                c1.markdown(f"**{p['prenom']} {p['nom']}**  \n{p['email']}")
+                if c2.button("Approuver", key=f"ap_{p['email']}", type="primary"):
+                    C.approve_user(p["email"])
+                    C.notify_user_approved(p["email"])
+                    st.rerun()
+                if c3.button("Refuser", key=f"rf_{p['email']}"):
+                    C.reject_user(p["email"])
+                    st.rerun()
     st.subheader("Membres de la structure")
+    st.caption("Les adresses de cette liste peuvent créer leur compte et entrer tout de suite. Une autre adresse "
+               "peut aussi demander un compte : vous l'approuvez ici.")
     with st.form("form_member", clear_on_submit=True):
         c1, c2 = cols(2)
         em = c1.text_input("Adresse e-mail")
@@ -719,8 +914,10 @@ def page_membres():
             else:
                 st.error("Adresse e-mail invalide.")
     ms = C.members()
-    st.dataframe(pd.DataFrame([(x["email"], x["name"], x["role"], x["freq"] or "—") for x in ms],
-                              columns=["E-mail", "Nom", "Rôle", "Rapports"]), hide_index=True, width="stretch")
+    st.dataframe(pd.DataFrame([(x["email"], x["name"], x["role"], x["freq"] or "—",
+                                "oui" if C.has_account(x["email"]) else "pas encore") for x in ms],
+                              columns=["E-mail", "Nom", "Rôle", "Rapports", "Compte créé"]),
+                 hide_index=True, width="stretch")
     if ms:
         c1, c2 = cols([3, 1])
         who = c1.selectbox("Retirer un membre", [x["email"] for x in ms], key="rm_member")
@@ -769,10 +966,17 @@ PAGES = {
     "rapports": ("Rapports", ":material/bar_chart:", page_rapports),
     "discussion": ("Discussion", ":material/forum:", page_discussion),
     "notifications": ("Notifications", ":material/notifications:", page_notifications),
+    "profil": ("Mon profil", ":material/account_circle:", page_profil),
     "membres": ("Membres & rapports", ":material/group:", page_membres),
 }
 NAV = [("PRINCIPAL", ["dashboard", "projets"]), ("TERRAIN", ["cultures", "activites", "photos"]),
-       ("FINANCES", ["budget", "rapports"]), ("ÉQUIPE", ["discussion", "notifications", "membres"])]
+       ("FINANCES", ["budget", "rapports"]), ("ÉQUIPE", ["discussion", "notifications", "profil", "membres"])]
+
+
+def visible(k):
+    """La page des membres n'est proposée qu'aux administrateurs quand l'identification est active."""
+    u = st.session_state.get("user")
+    return not (k == "membres" and u and not u["admin"])
 
 nb_alerts, nb_msgs = len(all_alerts()), unread()
 
@@ -800,7 +1004,7 @@ def project_picker():
 def topbar(page):
     p = C.get_project(PID())
     chips = (f'<span class="chip alert">🔔 {nb_alerts}</span>' if nb_alerts else "") + \
-            f'<span class="chip">👤 {html.escape(me())}</span>'
+            f'<span class="chip">{avatar_html(20) if st.session_state.get("user") else "👤"} {html.escape(me())}</span>'
     st.markdown(f'<div class="topbar"><div>SA-TH<span class="sep">/</span>{html.escape(p["name"])}'
                 f'<span class="sep">/</span><b>{PAGES[page][0]}</b></div><div>{chips}</div></div>',
                 unsafe_allow_html=True)
@@ -815,7 +1019,7 @@ with st.sidebar:
         project_picker()
         for section, keys in NAV:
             st.markdown(f'<div class="navsec">{section}</div>', unsafe_allow_html=True)
-            for k in keys:
+            for k in [x for x in keys if visible(x)]:
                 if st.button(label(k), key=f"nav_{k}", icon=PAGES[k][1], width="stretch",
                              type="primary" if st.session_state.page == k else "tertiary"):
                     st.session_state.page = k
@@ -823,10 +1027,12 @@ with st.sidebar:
     st.markdown('<div class="navsec">COMPTE</div>', unsafe_allow_html=True)
     u = st.session_state.get("user")
     if u:
-        st.caption(f"👤 {u['name']} · {u['email']}")
+        st.markdown(f'<div style="display:flex;align-items:center;gap:10px;padding:.2rem 0 .4rem">{avatar_html(38)}'
+                    f'<div style="line-height:1.2"><b>{html.escape(u["name"])}</b><br>'
+                    f'<small style="color:#6b7c63">{html.escape(u["email"])}</small></div></div>', unsafe_allow_html=True)
         if st.button("Se déconnecter", icon=":material/logout:", type="tertiary", width="stretch"):
             C.revoke_device_token(st.session_state.get("device_token"))
-            for k_ in ("user", "otp_email", "auth", "device_token"):
+            for k_ in ("user", "otp_email", "auth", "device_token", "avatar_b64"):
                 st.session_state.pop(k_, None)
             st.session_state.bridge_msg = {"type": "sath_forget"}
             st.rerun()
@@ -851,8 +1057,9 @@ with st.sidebar:
 
 if st.session_state.get("mobile"):
     project_picker()
-    page = st.selectbox("Menu", list(PAGES), format_func=label, key="nav_m",
-                        index=list(PAGES).index(st.session_state.page))
+    opts = [k for k in PAGES if visible(k)]
+    page = st.selectbox("Menu", opts, format_func=label, key="nav_m",
+                        index=opts.index(st.session_state.page) if st.session_state.page in opts else 0)
     st.session_state.page = page
 else:
     page = st.session_state.page
