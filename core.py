@@ -1,13 +1,16 @@
 """Noyau de SA-TH : base de données, rapports, PDF, membres et e-mails (sans Streamlit)."""
+import base64
 import hashlib
 import hmac
 import io
+import json
 import os
 import re
 import secrets
 import smtplib
 import sqlite3
 import ssl
+import threading
 import unicodedata
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
@@ -95,6 +98,13 @@ def rows(sql, args=()):
 _ready = set()
 
 
+def _add_col(t, col, typ):
+    if use_pg():
+        run(f"ALTER TABLE {t} ADD COLUMN IF NOT EXISTS {col} {typ}")
+    elif col not in [r[1] for r in rows(f"PRAGMA table_info({t})")]:
+        run(f"ALTER TABLE {t} ADD COLUMN {col} {typ}")
+
+
 def ensure_db():
     key = (use_pg(), os.environ.get("DATABASE_URL", DB))
     if key in _ready:
@@ -114,6 +124,9 @@ def ensure_db():
         "CREATE TABLE IF NOT EXISTS members(email TEXT PRIMARY KEY, name TEXT, role TEXT, freq TEXT)",
         "CREATE TABLE IF NOT EXISTS logincodes(email TEXT PRIMARY KEY, code TEXT, expires TEXT, tries INTEGER, sent TEXT)",
         "CREATE TABLE IF NOT EXISTS devices(token TEXT PRIMARY KEY, email TEXT, created TEXT, expires TEXT, last_used TEXT)",
+        f"CREATE TABLE IF NOT EXISTS logins(id {pk}, email TEXT, ts TEXT, how TEXT)",
+        "CREATE TABLE IF NOT EXISTS chat_reads(email TEXT PRIMARY KEY, last_id INTEGER)",
+        "CREATE TABLE IF NOT EXISTS push_subs(endpoint TEXT PRIMARY KEY, email TEXT, p256dh TEXT, auth TEXT, created TEXT)",
         f"CREATE TABLE IF NOT EXISTS users(email TEXT PRIMARY KEY, prenom TEXT, nom TEXT, pwd TEXT, photo {blob}, status TEXT, created TEXT, last_login TEXT, fails INTEGER, locked TEXT)",
     ):
         run(s_)
@@ -127,6 +140,10 @@ def ensure_db():
         run("ALTER TABLE messages ADD COLUMN IF NOT EXISTS email TEXT")
     elif "email" not in [r[1] for r in rows("PRAGMA table_info(messages)")]:
         run("ALTER TABLE messages ADD COLUMN email TEXT")
+    _add_col("users", "last_seen", "TEXT")
+    _add_col("messages", "at", "TEXT")
+    _add_col("messages", "img", blob)
+    _add_col("messages", "deleted", "INTEGER")
     if not rows("SELECT id FROM projects LIMIT 1"):
         run("INSERT INTO projects(name,site,descr,d_start,d_end,status) VALUES(?,?,?,?,?,?)",
             ("Projet principal", "", "", "", "", "actif"))
@@ -605,6 +622,223 @@ def notify_user_approved(email):
                   + (f"\n\n{os.environ['APP_URL']}" if os.environ.get("APP_URL") else ""))
     except Exception:
         pass
+
+
+# ---------- présence et journal des connexions ----------
+ONLINE_SECONDS = 180
+UTC_OFFSET = float(os.environ.get("SATH_UTC_OFFSET", "0"))  # Lomé = UTC
+
+
+def local_dt(iso):
+    return datetime.fromisoformat(iso) + timedelta(hours=UTC_OFFSET)
+
+
+def ago(iso):
+    """« à l'instant », « il y a 5 min », « hier 14:20 », « 21/12 08:05 »."""
+    if not iso:
+        return "jamais"
+    d = datetime.fromisoformat(iso)
+    sec = (_now() - d).total_seconds()
+    if sec < 60:
+        return "à l'instant"
+    if sec < 3600:
+        return f"il y a {int(sec // 60)} min"
+    l, n = local_dt(iso), local_dt(_now().isoformat())
+    if l.date() == n.date():
+        return f"aujourd'hui {l:%H:%M}"
+    if l.date() == (n - timedelta(days=1)).date():
+        return f"hier {l:%H:%M}"
+    return f"{l:%d/%m %H:%M}"
+
+
+def touch_user(email):
+    run("UPDATE users SET last_seen=? WHERE email=?", (_now().isoformat(), norm(email)))
+
+
+def team():
+    """Membres actifs, ceux en ligne d'abord (vu il y a moins de 3 minutes)."""
+    out = []
+    allowed = {m["email"] for m in members()} | admin_emails()
+    for e, p, n, ls, ll in rows("SELECT email,prenom,nom,last_seen,last_login FROM users WHERE status='actif'"):
+        if e not in allowed:
+            continue
+        seen = ls or ll or ""
+        online = bool(ls) and (_now() - datetime.fromisoformat(ls)).total_seconds() < ONLINE_SECONDS
+        out.append({"email": e, "name": f"{p or ''} {n or ''}".strip() or e, "last_seen": seen, "online": online})
+    return sorted(out, key=lambda x: (not x["online"],
+                                      -(datetime.fromisoformat(x["last_seen"]).timestamp() if x["last_seen"] else 0),
+                                      x["name"].lower()))
+
+
+def log_login(email, how):
+    r = rows("SELECT ts FROM logins WHERE email=? ORDER BY id DESC LIMIT 1", (norm(email),))
+    if r and (_now() - datetime.fromisoformat(r[0][0])).total_seconds() < 600:
+        return
+    run("INSERT INTO logins(email,ts,how) VALUES(?,?,?)", (norm(email), _now().isoformat(), how))
+
+
+def recent_logins(limit=60):
+    return [{"email": e, "ts": t, "how": h, "name": display_name(e)}
+            for e, t, h in rows("SELECT email,ts,how FROM logins ORDER BY id DESC LIMIT ?", (limit,))]
+
+
+# ---------- discussion ----------
+def chat_image(raw):
+    from PIL import Image, ImageOps
+    im = ImageOps.exif_transpose(Image.open(io.BytesIO(raw))).convert("RGB")
+    im.thumbnail((900, 900))
+    b = io.BytesIO()
+    im.save(b, "JPEG", quality=76, optimize=True)
+    return b.getvalue()
+
+
+def send_message(email, author, text, raw=None):
+    img = chat_image(raw) if raw else None
+    run("INSERT INTO messages(ts,author,text,email,at,img,deleted) VALUES(?,?,?,?,?,?,0)",
+        (_now().strftime("%d/%m %H:%M"), author, (text or "").strip(), norm(email), _now().isoformat(), img))
+    return rows("SELECT MAX(id) FROM messages")[0][0]
+
+
+def fetch_messages(limit=80):
+    r = rows("SELECT id,ts,author,text,email,at,deleted,CASE WHEN img IS NULL THEN 0 ELSE 1 END "
+             "FROM messages ORDER BY id DESC LIMIT ?", (limit,))[::-1]
+    return [{"id": i, "ts": ts or "", "author": a or "", "text": t or "", "email": norm(e), "at": at or "",
+             "deleted": bool(d), "has_img": bool(h)} for i, ts, a, t, e, at, d, h in r]
+
+
+def message_image(mid):
+    r = rows("SELECT img FROM messages WHERE id=?", (mid,))
+    return r[0][0] if r and r[0][0] else None
+
+
+def delete_message(mid, email, admin=False):
+    r = rows("SELECT email FROM messages WHERE id=?", (mid,))
+    if r and (admin or (norm(r[0][0]) and norm(r[0][0]) == norm(email))):
+        run("UPDATE messages SET deleted=1, text='', img=NULL WHERE id=?", (mid,))
+        return True
+    return False
+
+
+def mark_read(email, last_id):
+    if email and last_id:
+        run("INSERT INTO chat_reads(email,last_id) VALUES(?,?) ON CONFLICT(email) DO UPDATE SET "
+            "last_id=excluded.last_id WHERE excluded.last_id>chat_reads.last_id", (norm(email), int(last_id)))
+
+
+def read_state():
+    return {e: i for e, i in rows("SELECT email,last_id FROM chat_reads")}
+
+
+def unread_count(email):
+    r = rows("SELECT last_id FROM chat_reads WHERE email=?", (norm(email),))
+    if not r:  # premier passage : l'historique existant est considéré comme lu
+        mark_read(email, rows("SELECT COALESCE(MAX(id),0) FROM messages")[0][0] or 1)
+        return 0
+    return rows("SELECT COUNT(*) FROM messages WHERE id>? AND COALESCE(email,'')<>? AND COALESCE(deleted,0)=0",
+                (r[0][0], norm(email)))[0][0]
+
+
+def latest_from_others(email):
+    r = rows("SELECT id,author,text,CASE WHEN img IS NULL THEN 0 ELSE 1 END FROM messages "
+             "WHERE COALESCE(email,'')<>? AND COALESCE(deleted,0)=0 ORDER BY id DESC LIMIT 1", (norm(email),))
+    return {"id": r[0][0], "author": r[0][1] or "", "text": r[0][2] or "", "has_img": bool(r[0][3])} if r else None
+
+
+# ---------- notifications push (application installée) ----------
+PUSH_HOSTS = ("fcm.googleapis.com", "push.services.mozilla.com", "push.apple.com", "notify.windows.com")
+
+
+def push_endpoint_ok(ep):
+    m = re.match(r"https://([^/]+)/", ep or "")
+    return bool(m) and any(m.group(1) == h or m.group(1).endswith("." + h) for h in PUSH_HOSTS)
+
+
+def vapid():
+    """Clés d'envoi des notifications : créées une fois, conservées dans la base. Retourne (PEM privé, clé publique)."""
+    try:
+        from cryptography.hazmat.primitives import serialization as ser
+        from cryptography.hazmat.primitives.asymmetric import ec
+    except Exception:
+        return None, None
+    if not get("vapid"):
+        k = ec.generate_private_key(ec.SECP256R1())
+        pem = k.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.PKCS8, ser.NoEncryption()).decode()
+        raw = k.public_key().public_bytes(ser.Encoding.X962, ser.PublicFormat.UncompressedPoint)
+        pub = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+        run("INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO NOTHING", ("vapid", json.dumps({"pem": pem, "pub": pub})))
+    d = json.loads(get("vapid"))
+    return d["pem"], d["pub"]
+
+
+def vapid_public():
+    return vapid()[1]
+
+
+def save_push_sub(email, sub):
+    ep = sub.get("endpoint", "")
+    keys = sub.get("keys", {})
+    if not push_endpoint_ok(ep) or not keys.get("p256dh") or not keys.get("auth"):
+        return False
+    run("INSERT INTO push_subs(endpoint,email,p256dh,auth,created) VALUES(?,?,?,?,?) ON CONFLICT(endpoint) DO UPDATE SET "
+        "email=excluded.email, p256dh=excluded.p256dh, auth=excluded.auth",
+        (ep, norm(email), keys["p256dh"], keys["auth"], _now().isoformat()))
+    return True
+
+
+def push_devices(email):
+    return rows("SELECT COUNT(*) FROM push_subs WHERE email=?", (norm(email),))[0][0]
+
+
+def push_enabled(email):
+    return get(f"pushpref_{norm(email)}", "1") == "1"
+
+
+def set_push_pref(email, on):
+    put(f"pushpref_{norm(email)}", "1" if on else "0")
+
+
+def send_push(emails, title, body, tag="sath-chat", force=False, ttl=3600):
+    """Envoie une notification aux appareils enregistrés de ces membres. Retourne le nombre d'envois réussis."""
+    emails = [norm(e) for e in emails if e]
+    if not emails:
+        return 0
+    try:
+        from py_vapid import Vapid
+        from pywebpush import WebPushException, webpush
+    except Exception:
+        return 0
+    pem, _ = vapid()
+    if not pem:
+        return 0
+    v = Vapid.from_pem(pem.encode())
+    q = ",".join("?" * len(emails))
+    contact = os.environ.get("SMTP_USER") or next(iter(admin_emails()), "admin@example.org")
+    sent = 0
+    for ep, p, a in rows(f"SELECT endpoint,p256dh,auth FROM push_subs WHERE email IN ({q})", tuple(emails)):
+        try:
+            webpush({"endpoint": ep, "keys": {"p256dh": p, "auth": a}},
+                    json.dumps({"title": title, "body": body, "tag": tag, "force": force, "url": "./"}),
+                    vapid_private_key=v, vapid_claims={"sub": f"mailto:{contact}"}, ttl=ttl, timeout=10)
+            sent += 1
+        except WebPushException as ex:
+            code = getattr(getattr(ex, "response", None), "status_code", None)
+            if code in (404, 410):
+                run("DELETE FROM push_subs WHERE endpoint=?", (ep,))
+        except Exception:
+            pass
+    return sent
+
+
+def notify_new_message(sender_email, author, text, has_img):
+    """Prévient en arrière-plan les autres membres (appareils avec notifications activées)."""
+    def _go():
+        try:
+            dest = [e for (e,) in rows("SELECT email FROM users WHERE status='actif'")
+                    if e != norm(sender_email) and push_enabled(e)]
+            send_push(dest, f"💬 {author}", ("📷 Photo" if has_img and not text else text)[:140])
+        except Exception:
+            pass
+    threading.Thread(target=_go, daemon=True).start()
 
 
 # ---------- e-mails ----------
