@@ -5,7 +5,9 @@ import html
 import json
 import os
 import threading
-from datetime import date, datetime
+import time
+import zlib
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 import streamlit as st
@@ -152,24 +154,52 @@ def all_alerts():
 
 
 def unread():
+    u = st.session_state.get("user")
+    if u:
+        return C.unread_count(u["email"])
     return rows("SELECT COUNT(*) FROM messages WHERE id>? AND author<>?",
                 (st.session_state.get("seen", 0), me()))[0][0]
 
 
+def beat():
+    """Signale que le membre est en ligne (au plus une fois par minute)."""
+    u = st.session_state.get("user")
+    if u and time.time() - st.session_state.get("last_beat", 0) > 60:
+        C.touch_user(u["email"])
+        st.session_state.last_beat = time.time()
+
+
+def show_html(code, height):
+    if hasattr(st, "iframe"):
+        st.iframe(code, height=height)
+    else:
+        components.html(code, height=height)
+
+
 # ---------- identification ----------
 def bridge():
-    """Garde le jeton « rester connecté » : cookie du site (accès direct) et message à l'application installée."""
-    msg = st.session_state.get("bridge_msg")
-    if msg:
-        origin = os.environ.get("PWA_ORIGIN", "*")
-        code = ("<script>(function(){var m=%s,o=%s;try{if(m.type==='sath_token'){document.cookie='sath_t='+m.token+"
-                "'; max-age=7776000; path=/; Secure; SameSite=None';}else{document.cookie='sath_t=; max-age=0; path=/; "
-                "Secure; SameSite=None';}}catch(e){}try{window.top.postMessage(m,o)}catch(e){}})();</script>"
-                % (json.dumps(msg), json.dumps(origin)))
-        if hasattr(st, "iframe"):
-            st.iframe(code, height=1)
-        else:
-            components.html(code, height=0)
+    """Garde le jeton « rester connecté » (cookie + application installée) et transmet la clé des notifications."""
+    msgs = []
+    if st.session_state.get("bridge_msg"):
+        msgs.append(st.session_state.bridge_msg)
+    if st.session_state.get("user"):
+        pub = C.vapid_public()
+        if pub:
+            msgs.append({"type": "sath_vapid", "key": pub})
+    if not msgs:
+        return
+    origin = os.environ.get("PWA_ORIGIN", "*")
+    code = ("<script>(function(ms,o){ms.forEach(function(m){try{if(m.type==='sath_token'){document.cookie="
+            "'sath_t='+m.token+'; max-age=7776000; path=/; Secure; SameSite=None';}else if(m.type==='sath_forget'){"
+            "document.cookie='sath_t=; max-age=0; path=/; Secure; SameSite=None';}}catch(e){}"
+            "try{window.top.postMessage(m,o)}catch(e){}})})(%s,%s);</script>" % (json.dumps(msgs), json.dumps(origin)))
+    show_html(code, 1)
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _avatar_b64(email):
+    p = C.user_photo(email)
+    return base64.b64encode(p).decode() if p else ""
 
 
 def set_user(email):
@@ -180,10 +210,7 @@ def set_user(email):
 
 def avatar_html(size=30, email=None, name=None):
     u = st.session_state.get("user") or {}
-    b64 = st.session_state.get("avatar_b64", "") if not email else ""
-    if email:
-        p = C.user_photo(email)
-        b64 = base64.b64encode(p).decode() if p else ""
+    b64 = _avatar_b64(email) if email else st.session_state.get("avatar_b64", "")
     name = name or u.get("name") or "?"
     if b64:
         return (f'<img src="data:image/jpeg;base64,{b64}" style="width:{size}px;height:{size}px;border-radius:50%;'
@@ -196,6 +223,7 @@ def avatar_html(size=30, email=None, name=None):
 
 def do_login(email, remember=True):
     set_user(email)
+    C.log_login(email, "mot de passe")
     for k in ("reg", "fg"):
         st.session_state.pop(k, None)
     if remember:
@@ -351,6 +379,7 @@ def login_gate():
             email = C.check_device_token(t)
             if email:
                 set_user(email)
+                C.log_login(email, "appareil mémorisé")
                 st.session_state.device_token = t
                 st.session_state.bridge_msg = {"type": "sath_token", "token": t}
                 return
@@ -498,6 +527,11 @@ def page_dashboard():
                 th = C.photo_thumbs([x["id"] for x in ph])
                 for col, x in zip(st.columns(len(ph)), ph):
                     col.image(th[x["id"]], caption=f"{C.photo_code(x['id'])} · {x['ident'] or '—'}")
+    if st.session_state.get("user"):
+        with st.container(border=True):
+            st.markdown('<div class="cardtitle">Équipe</div><div class="cardsub">Qui est connecté</div>',
+                        unsafe_allow_html=True)
+            presence_card()
 
 
 def page_cultures():
@@ -767,34 +801,205 @@ def page_projets():
                 st.rerun()
 
 
-@st.fragment(run_every=5)
-def chat_box():
-    msgs = rows("SELECT id,ts,author,text,email FROM messages ORDER BY id DESC LIMIT 100")[::-1]
-    av = C.photos_by_email([m[4] for m in msgs])
-    with st.container(height=420):
-        if not msgs:
-            st.caption("Aucun message pour le moment.")
-        for _, ts, au, tx, em in msgs:
-            mine = au == me()
-            with st.chat_message("user" if mine else "assistant",
-                                 avatar=av.get(C.norm(em)) or ("🧑‍🌾" if mine else "🌱")):
-                st.markdown(f"**{au}** · {ts}")
-                st.write(tx)
+CHAT_CSS = """<style>
+*{box-sizing:border-box}html,body{margin:0;height:100%;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+#chat{height:100%;overflow-y:auto;padding:10px 12px 14px;background:#efeae2}
+.day{text-align:center;margin:10px 0 6px}.day span{background:#fff;color:#5b6b54;font-size:12px;padding:3px 12px;border-radius:12px;box-shadow:0 1px 1px rgba(0,0,0,.1)}
+.row{display:flex;gap:7px;margin:2px 0;align-items:flex-end}.row.me{justify-content:flex-end}
+.av{width:30px;height:30px;border-radius:50%;object-fit:cover;flex:0 0 30px}.avi{display:inline-flex;align-items:center;justify-content:center;background:#2f7d32;color:#fff;font-size:12px;font-weight:700}.sp{width:30px;flex:0 0 30px}
+.bub{max-width:78%;padding:6px 9px 3px;border-radius:12px;background:#fff;box-shadow:0 1px 1px rgba(0,0,0,.13)}
+.me .bub{background:#dcf1d3;border-top-right-radius:3px}.other .bub{border-top-left-radius:3px}
+.who{font-size:12.5px;font-weight:700;margin-bottom:1px}.txt{font-size:15px;line-height:1.35;word-wrap:break-word;color:#1f2d1a}
+.txt.del{color:#8a8f87;font-style:italic}.pic{max-width:100%;max-height:280px;border-radius:8px;display:block;margin:2px 0 3px}
+.meta{font-size:11px;color:#8a8f87;text-align:right;margin:1px 0 0;white-space:nowrap}.tick{margin-left:3px;color:#9aa39a}.tick.seen{color:#34b7f1}
+.seenby{font-size:11px;color:#6b7c63;text-align:right;margin:2px 4px 6px}
+.empty{text-align:center;color:#6b7c63;margin-top:30px;font-size:14px}
+@media(max-width:520px){.bub{max-width:86%}}
+</style>"""
+PALETTE = ["#c0392b", "#8e44ad", "#2874a6", "#117a65", "#b9770e", "#6c3483", "#1f618d", "#a04000"]
+
+
+@st.cache_data(max_entries=300, show_spinner=False)
+def _img_b64(mid):
+    b = C.message_image(mid)
+    return base64.b64encode(b).decode() if b else ""
+
+
+def _day_label(d):
+    today = C.local_dt(C._now().isoformat()).date()
+    if d == today:
+        return "Aujourd'hui"
+    if d == today - timedelta(days=1):
+        return "Hier"
+    return f"{JOURS[d.weekday()].capitalize()} {d.day} {MOIS[d.month - 1]}"
+
+
+def _chat_avatar(email, name):
+    b64 = _avatar_b64(email) if email else ""
+    if b64:
+        return f'<img class="av" src="data:image/jpeg;base64,{b64}">'
+    ini = "".join(w[0] for w in (name or "?").split()[:2]).upper() or "?"
+    return f'<span class="av avi">{html.escape(ini)}</span>'
+
+
+def chat_html(msgs, me_email, me_name):
+    reads = C.read_state()
+    names = {t["email"]: t["name"] for t in C.team()}
+    out, prev, last_day, last_mine = [], None, None, None
+    for m in msgs:
+        mine = (m["email"] == me_email) if me_email else (m["author"] == me_name)
+        if mine:
+            last_mine = m
+    for m in msgs:
+        mine = (m["email"] == me_email) if me_email else (m["author"] == me_name)
+        if m["at"]:
+            dt = C.local_dt(m["at"])
+            day, hhmm, dlabel = dt.date(), f"{dt:%H:%M}", _day_label(dt.date())
+        else:
+            day, hhmm, dlabel = "old", m["ts"], "Anciens messages"
+        if day != last_day:
+            out.append(f'<div class="day"><span>{html.escape(dlabel)}</span></div>')
+            last_day, prev = day, None
+        grouped = bool(prev and prev["email"] == m["email"] and prev["author"] == m["author"])
+        if m["deleted"]:
+            body = '<div class="txt del">🚫 Ce message a été supprimé</div>'
+        else:
+            body = ""
+            if m["has_img"]:
+                b = _img_b64(m["id"])
+                body += f'<img class="pic" src="data:image/jpeg;base64,{b}">' if b else ""
+            if m["text"]:
+                body += f'<div class="txt">{html.escape(m["text"]).replace(chr(10), "<br>")}</div>'
+        tick = ""
+        if mine and me_email and not m["deleted"]:
+            seen = any(e != me_email and i >= m["id"] for e, i in reads.items())
+            tick = f'<span class="tick {"seen" if seen else ""}">{"✓✓" if seen else "✓"}</span>'
+        meta = f'<div class="meta">{html.escape(hhmm)}{tick}</div>'
+        if mine:
+            out.append(f'<div class="row me"><div class="bub">{body}{meta}</div></div>')
+        else:
+            color = PALETTE[zlib.crc32((m["email"] or m["author"]).encode()) % len(PALETTE)]
+            who = "" if grouped else f'<div class="who" style="color:{color}">{html.escape(m["author"])}</div>'
+            av = '<div class="sp"></div>' if grouped else _chat_avatar(m["email"], m["author"])
+            out.append(f'<div class="row other">{av}<div class="bub">{who}{body}{meta}</div></div>')
+        if last_mine is m and me_email:
+            vus = [names.get(e, e) for e, i in reads.items() if e != me_email and i >= m["id"]]
+            if vus:
+                out.append(f'<div class="seenby">Vu par {html.escape(", ".join(vus))}</div>')
+        prev = m
+    if not out:
+        out = ['<div class="empty">Aucun message pour le moment.<br>Écrivez le premier !</div>']
+    return (f'<!doctype html><html><head><meta charset="utf-8">{CHAT_CSS}</head><body><div id="chat">'
+            + "".join(out) + '</div><script>var c=document.getElementById("chat");c.scrollTop=c.scrollHeight;</script></body></html>')
+
+
+@st.fragment(run_every=3)
+def chat_view():
+    u = st.session_state.get("user")
+    em = u["email"] if u else ""
+    msgs = C.fetch_messages(80)
+    if em and msgs:
+        C.mark_read(em, msgs[-1]["id"])
+        beat()
     if msgs:
-        st.session_state.seen = msgs[-1][0]
+        st.session_state.seen = msgs[-1]["id"]
+    show_html(chat_html(msgs, em, me()), 430 if st.session_state.get("mobile") else 520)
+
+
+def presence_card():
+    tm = C.team()
+    if not tm:
+        st.caption("Aucun membre pour le moment.")
+    for t in tm:
+        etat = ('<span style="color:#2f7d32;font-weight:600">● en ligne</span>' if t["online"]
+                else f'<span style="color:#6b7c63">vu {C.ago(t["last_seen"])}</span>' if t["last_seen"]
+                else '<span style="color:#9aa39a">jamais connecté</span>')
+        st.markdown(f'<div class="li" style="display:flex;align-items:center;gap:10px">'
+                    f'{avatar_html(30, email=t["email"], name=t["name"])}<div style="flex:1"><b>{html.escape(t["name"])}</b></div>'
+                    f'{etat}</div>', unsafe_allow_html=True)
+
+
+def _chat_input_value(msg):
+    if isinstance(msg, str):
+        return msg, []
+    if isinstance(msg, dict):
+        return msg.get("text", "") or "", msg.get("files", []) or []
+    return getattr(msg, "text", "") or "", getattr(msg, "files", []) or []
 
 
 def page_discussion():
-    st.header("Discussion")
-    if not st.session_state.get("user") and not st.session_state.get("name"):
+    u = st.session_state.get("user")
+    em = u["email"] if u else ""
+    if not u and not st.session_state.get("name"):
         st.info("Indiquez votre nom dans le menu de gauche pour signer vos messages.")
-    chat_box()
-    msg = st.chat_input("Écrire un message…")
-    if msg and msg.strip():
-        run("INSERT INTO messages(ts,author,text,email) VALUES(?,?,?,?)",
-            (datetime.now().strftime("%d/%m %H:%M"), me(), msg.strip(),
-             (st.session_state.get("user") or {}).get("email", "")))
-        st.rerun()
+    tm = C.team()
+    on = [t for t in tm if t["online"]]
+    stack = "".join(f'<span style="margin-left:-8px;border:2px solid #fff;border-radius:50%;display:inline-block">'
+                    f'{avatar_html(34, email=t["email"], name=t["name"])}</span>' for t in tm[:5])
+    st.markdown(f'<div style="display:flex;align-items:center;gap:12px;background:#fff;border:1px solid #dbe6d2;'
+                f'border-radius:14px;padding:.55rem .9rem;margin-bottom:.5rem"><div style="padding-left:8px">{stack}</div>'
+                f'<div style="line-height:1.25"><b>Discussion de l\'équipe</b><br><small style="color:#6b7c63">'
+                f'{len(tm)} membre(s) · <span style="color:#2f7d32">{len(on)} en ligne</span>'
+                f'{": " + html.escape(", ".join(t["name"].split()[0] for t in on)) if on else ""}</small></div></div>',
+                unsafe_allow_html=True)
+    chat_view()
+    msg = st.chat_input("Écrire un message", accept_file=True, file_type=["jpg", "jpeg", "png", "webp"])
+    if msg:
+        text, files = _chat_input_value(msg)
+        text = text.strip()
+        if text or files:
+            ok, last = True, None
+            for i, f in enumerate(files or [None]):
+                try:
+                    last = C.send_message(em, me(), text if i == 0 else "", f.getvalue() if f else None)
+                    C.notify_new_message(em, me(), text if i == 0 else "", bool(f))
+                except Exception:
+                    ok = False
+            if not ok:
+                st.error("Une image n'a pas pu être lue.")
+            if last:
+                C.mark_read(em, last)
+                st.rerun()
+    pool = [m for m in C.fetch_messages(60) if not m["deleted"] and ((m["email"] == em and em) or is_admin())][-15:]
+    with st.expander("Supprimer un message"):
+        if not pool:
+            st.caption("Aucun message à supprimer.")
+        else:
+            sel = st.selectbox("Message", [m["id"] for m in pool[::-1]], key="del_msg", format_func=lambda i: next(
+                f"{(C.local_dt(m['at']) if m['at'] else '')!s:.16} · {m['author'].split()[0]} · "
+                f"{(m['text'] or '📷 Photo')[:40]}" for m in pool if m["id"] == i))
+            if st.button("Supprimer pour tout le monde", key="del_msg_btn"):
+                C.delete_message(sel, em, is_admin())
+                st.rerun()
+    with st.expander("Qui est connecté ?"):
+        presence_card()
+
+
+@st.fragment(run_every=5)
+def notifier():
+    """Prévient (message à l'écran + bouton) quand un nouveau message arrive pendant qu'on est sur une autre page."""
+    u = st.session_state.get("user")
+    if not u:
+        return
+    beat()
+    last = C.latest_from_others(u["email"])
+    if last:
+        seen = st.session_state.get("notif_seen")
+        if seen is None:
+            st.session_state.notif_seen = last["id"]
+        elif last["id"] > seen:
+            st.session_state.notif_seen = last["id"]
+            if st.session_state.get("page") != "discussion":
+                apercu = "📷 Photo" if last["has_img"] and not last["text"] else last["text"][:80]
+                st.toast(f"{last['author']} : {apercu}", icon="💬")
+    n = C.unread_count(u["email"])
+    if n and st.session_state.get("page") != "discussion":
+        if st.button(f"💬 {n} nouveau{'x' if n > 1 else ''} message{'s' if n > 1 else ''}", key="goto_chat",
+                     type="primary", width="stretch"):
+            st.session_state.page = "discussion"
+            if "nav_m" in st.session_state:
+                st.session_state.nav_m = "discussion"
+            st.rerun(scope="app")
 
 
 def page_notifications():
@@ -857,6 +1062,19 @@ def page_profil():
                 st.error("Le mot de passe actuel est incorrect.")
             else:
                 st.success("Mot de passe modifié.")
+    st.subheader("Notifications des messages")
+    on = st.toggle("Me notifier à chaque nouveau message", value=C.push_enabled(u["email"]), key="push_pref_tg")
+    if on != C.push_enabled(u["email"]):
+        C.set_push_pref(u["email"], on)
+    nd = C.push_devices(u["email"])
+    st.caption(f"{nd} appareil(s) enregistré(s). Dans l'application installée, touchez « Activer » dans la bande verte "
+               "en haut de l'écran pour recevoir les notifications même quand l'application est fermée.")
+    if st.button("Envoyer une notification de test", key="push_test"):
+        n_ok = C.send_push([u["email"]], "🔔 SA-TH", "Les notifications fonctionnent sur cet appareil.", force=True)
+        if n_ok:
+            st.success(f"Notification envoyée à {n_ok} appareil(s).")
+        else:
+            st.warning("Aucun appareil n'a reçu la notification : activez-les d'abord dans l'application installée.")
     st.subheader("Sécurité")
     st.caption("Déconnecte tous vos appareils, y compris celui-ci : le code sera redemandé partout.")
     if st.button("Déconnecter tous mes appareils", key="logout_all"):
@@ -914,9 +1132,13 @@ def page_membres():
             else:
                 st.error("Adresse e-mail invalide.")
     ms = C.members()
+    vus = {t["email"]: t for t in C.team()}
     st.dataframe(pd.DataFrame([(x["email"], x["name"], x["role"], x["freq"] or "—",
-                                "oui" if C.has_account(x["email"]) else "pas encore") for x in ms],
-                              columns=["E-mail", "Nom", "Rôle", "Rapports", "Compte créé"]),
+                                "oui" if C.has_account(x["email"]) else "pas encore",
+                                "en ligne" if vus.get(x["email"], {}).get("online")
+                                else C.ago(vus.get(x["email"], {}).get("last_seen", "")) if vus.get(x["email"]) else "—")
+                               for x in ms],
+                              columns=["E-mail", "Nom", "Rôle", "Rapports", "Compte créé", "Dernière activité"]),
                  hide_index=True, width="stretch")
     if ms:
         c1, c2 = cols([3, 1])
@@ -924,6 +1146,14 @@ def page_membres():
         if c2.button("Retirer", key="rm_member_btn"):
             C.delete_member(who)
             st.rerun()
+    st.subheader("Connexions récentes")
+    lg = C.recent_logins(50)
+    if lg:
+        st.dataframe(pd.DataFrame([(C.local_dt(x["ts"]).strftime("%d/%m/%Y %H:%M"), C.ago(x["ts"]), x["name"], x["email"],
+                                    x["how"]) for x in lg], columns=["Date", "Il y a", "Nom", "E-mail", "Mode"]),
+                     hide_index=True, width="stretch")
+    else:
+        st.caption("Aucune connexion enregistrée pour le moment.")
     st.subheader("Envoyer un rapport maintenant")
     c1, c2, c3 = cols(3)
     kind = c1.selectbox("Période", ["Jour", "Semaine", "Mois"], key="snd_k")
@@ -947,9 +1177,24 @@ def page_membres():
             st.write("• " + line)
 
 
+def ingest_push():
+    """Enregistre l'abonnement aux notifications envoyé par l'application installée (paramètre « ps »)."""
+    u = st.session_state.get("user")
+    ps = st.query_params.get("ps")
+    if u and ps and st.session_state.get("ps_done") != ps:
+        try:
+            sub = json.loads(base64.urlsafe_b64decode(ps + "=" * (-len(ps) % 4)).decode())
+            C.save_push_sub(u["email"], sub)
+        except Exception:
+            pass
+        st.session_state.ps_done = ps
+
+
 # ---------- application ----------
 C.ensure_db()
 login_gate()
+beat()
+ingest_push()
 if "seen" not in st.session_state:
     st.session_state.seen = rows("SELECT COALESCE(MAX(id),0) FROM messages")[0][0]
 st.markdown(THEME_CSS, unsafe_allow_html=True)
@@ -985,7 +1230,7 @@ def label(k):
     t = PAGES[k][0]
     if k == "notifications" and nb_alerts:
         t += f" ({nb_alerts})"
-    if k == "discussion" and nb_msgs:
+    if k == "discussion" and nb_msgs and st.session_state.get("page") != "discussion":
         t += f" ({nb_msgs})"
     return t
 
@@ -1003,7 +1248,9 @@ def project_picker():
 
 def topbar(page):
     p = C.get_project(PID())
-    chips = (f'<span class="chip alert">🔔 {nb_alerts}</span>' if nb_alerts else "") + \
+    nb_on = sum(t["online"] for t in C.team()) if st.session_state.get("user") else 0
+    chips = (f'<span class="chip">🟢 {nb_on} en ligne</span>' if nb_on else "") + \
+            (f'<span class="chip alert">🔔 {nb_alerts}</span>' if nb_alerts else "") + \
             f'<span class="chip">{avatar_html(20) if st.session_state.get("user") else "👤"} {html.escape(me())}</span>'
     st.markdown(f'<div class="topbar"><div>SA-TH<span class="sep">/</span>{html.escape(p["name"])}'
                 f'<span class="sep">/</span><b>{PAGES[page][0]}</b></div><div>{chips}</div></div>',
@@ -1024,6 +1271,7 @@ with st.sidebar:
                              type="primary" if st.session_state.page == k else "tertiary"):
                     st.session_state.page = k
                     st.rerun()
+        notifier()
     st.markdown('<div class="navsec">COMPTE</div>', unsafe_allow_html=True)
     u = st.session_state.get("user")
     if u:
@@ -1061,6 +1309,7 @@ if st.session_state.get("mobile"):
     page = st.selectbox("Menu", opts, format_func=label, key="nav_m",
                         index=opts.index(st.session_state.page) if st.session_state.page in opts else 0)
     st.session_state.page = page
+    notifier()
 else:
     page = st.session_state.page
 
