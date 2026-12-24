@@ -3,3 +3,4 @@ pandas
 reportlab
 pillow
 psycopg2-binary
+pywebpush
