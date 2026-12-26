@@ -11,16 +11,14 @@ import smtplib
 import sqlite3
 import ssl
 import threading
+import time
 import unicodedata
+from collections import OrderedDict
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from email.message import EmailMessage
 from xml.sax.saxutils import escape
 
-from reportlab.lib import colors
-from reportlab.lib.pagesizes import A4
-from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 DB = os.environ.get("SATH_DB", "sath.db")
 CR = {"gombo": "Gombo", "patate": "Patate douce"}
@@ -87,12 +85,68 @@ def _exec(sql, args=(), fetch=False):
             pool.putconn(conn, close=bad)
 
 
+_cache = {}
+_cl = threading.Lock()
+CACHE_TTL = 30.0   # secondes ; toute écriture invalide aussitôt les lectures de la même table
+_TBL = re.compile(r"\b(?:from|join|into|update)\s+([a-z_][a-z0-9_]*)", re.I)
+
+
+def _tables(sql):
+    return frozenset(t.lower() for t in _TBL.findall(sql))
+
+
 def run(sql, args=()):
-    return _exec(sql, args)[1]
+    n = _exec(sql, args)[1]
+    ts = _tables(sql)
+    with _cl:
+        if not ts:
+            _cache.clear()
+        else:
+            for k in [k for k, v in _cache.items() if not v[2] or v[2] & ts]:
+                del _cache[k]
+    return n
 
 
-def rows(sql, args=()):
-    return _exec(sql, args, fetch=True)[0]
+def rows(sql, args=(), ttl=None):
+    """Lecture avec mémoire courte (ttl=0 : toujours à jour). Évite de rappeler la base pour rien."""
+    ttl = CACHE_TTL if ttl is None else ttl
+    key = (sql, tuple(args))
+    if ttl > 0:
+        with _cl:
+            hit = _cache.get(key)
+        if hit and time.monotonic() - hit[0] < ttl:
+            return hit[1]
+    out = _exec(sql, args, fetch=True)[0]
+    if ttl > 0:
+        with _cl:
+            if len(_cache) > 800:
+                _cache.clear()
+            _cache[key] = (time.monotonic(), out, _tables(sql))
+    return out
+
+
+_blobs = OrderedDict()   # images immuables gardées en mémoire (miniatures, photos de discussion)
+
+
+def _blob_get(key):
+    with _cl:
+        v = _blobs.get(key)
+        if v is not None:
+            _blobs.move_to_end(key)
+        return v
+
+
+def _blob_put(key, v, cap=200):
+    with _cl:
+        _blobs[key] = v
+        while len(_blobs) > cap:
+            _blobs.popitem(last=False)
+
+
+def _blob_drop(*keys):
+    with _cl:
+        for k in keys:
+            _blobs.pop(k, None)
 
 
 _ready = set()
@@ -234,19 +288,23 @@ def period(kind, ref):
 
 
 def alerts(pid):
+    keys = [f"{f}_{pid}_{k}" for k in CR for f in ("sow", "days")]
+    st_ = dict(rows(f"SELECT k,v FROM settings WHERE k IN ({','.join('?' * len(keys))})", tuple(keys)))
+    bud = {c: float(v) for c, v in rows("SELECT crop,COALESCE(SUM(amount),0) FROM budgets WHERE project=? GROUP BY crop", (pid,))}
+    exp = {c: float(v) for c, v in rows("SELECT crop,COALESCE(SUM(amount),0) FROM expenses WHERE project=? GROUP BY crop", (pid,))}
     out = []
     for k, n in CR.items():
-        h = harvest(pid, k)
-        if h:
+        sow = st_.get(f"sow_{pid}_{k}")
+        if sow:
+            h = date.fromisoformat(sow) + timedelta(days=int(st_.get(f"days_{pid}_{k}", DEF_DAYS[k])))
             d = (h - date.today()).days
             if 0 <= d <= 7:
                 out.append(f"{n} : récolte probable dans {d} jour(s) ({h:%d/%m/%Y}).")
             elif d < 0:
                 out.append(f"{n} : la date de récolte probable ({h:%d/%m/%Y}) est dépassée de {-d} jour(s).")
-        b, sp = ptotal(pid, "budgets", k), ptotal(pid, "expenses", k)
-        if b and sp > b:
-            out.append(f"Budget {n} dépassé : {money(sp)} dépensés pour {money(b)} prévus.")
-    tb, te = ptotal(pid, "budgets"), ptotal(pid, "expenses")
+        if bud.get(k) and exp.get(k, 0) > bud[k]:
+            out.append(f"Budget {n} dépassé : {money(exp[k])} dépensés pour {money(bud[k])} prévus.")
+    tb, te = sum(bud.values()), sum(exp.values())
     if tb and te > tb:
         out.append(f"Budget global dépassé de {money(te - tb)}.")
     elif tb and (tb - te) < 0.1 * tb:
@@ -286,24 +344,42 @@ def list_photos(pid):
 
 
 def photo_thumbs(ids):
-    if not ids:
-        return {}
-    q = ",".join("?" * len(ids))
-    return {i: t for i, t in rows(f"SELECT id,thumb FROM photos WHERE id IN ({q})", tuple(ids))}
+    out, missing = {}, []
+    for i in ids:
+        v = _blob_get(("thumb", i))
+        if v is None:
+            missing.append(i)
+        else:
+            out[i] = v
+    if missing:
+        q = ",".join("?" * len(missing))
+        for i, t in rows(f"SELECT id,thumb FROM photos WHERE id IN ({q})", tuple(missing), ttl=0):
+            out[i] = t
+            _blob_put(("thumb", i), t, cap=300)
+    return out
 
 
 def get_photo(i):
-    r = rows("SELECT img FROM photos WHERE id=?", (i,))
-    return r[0][0] if r else None
+    v = _blob_get(("photo", i))
+    if v is None:
+        r = rows("SELECT img FROM photos WHERE id=?", (i,), ttl=0)
+        v = r[0][0] if r and r[0][0] else b""
+        if v:
+            _blob_put(("photo", i), v, cap=40)
+    return v or None
 
 
 def delete_photo(i):
     run("DELETE FROM photos WHERE id=?", (i,))
+    _blob_drop(("thumb", i), ("photo", i))
 
 
 def photos_pdf(pid, photos, limit=60):
     from PIL import Image
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
     from reportlab.platypus import Image as RLImage
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
     sty = getSampleStyleSheet()
     cell = ParagraphStyle("cap", parent=sty["BodyText"], fontSize=8, leading=10)
     shown = photos[:limit]
@@ -335,6 +411,10 @@ def photos_pdf(pid, photos, limit=60):
 
 # ---------- PDF ----------
 def make_pdf(title, headers, data, foot=""):
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
     buf = io.BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=36, rightMargin=36, topMargin=36, bottomMargin=36)
     sty = getSampleStyleSheet()
@@ -374,8 +454,8 @@ def report_data(kind, ref, pid):
     return {"start": st_, "end": e, "a": a, "x": x, "i": i, "ph": ph, "spent": sum(r[4] for r in x), "data": data}
 
 
-def report_pdf(kind, ref, pid):
-    r = report_data(kind, ref, pid)
+def report_pdf(kind, ref, pid, r=None):
+    r = r or report_data(kind, ref, pid)
     title = f"{pname(pid)} · Rapport {kind.lower()} du {r['start']:%d/%m/%Y} au {r['end']:%d/%m/%Y}"
     tb, te = ptotal(pid, "budgets"), ptotal(pid, "expenses")
     foot = f"Dépenses de la période : {money(r['spent'])} · Solde du budget du projet : {money(tb - te)}"
@@ -499,7 +579,7 @@ def get_user(email):
 
 
 def user_photo(email):
-    r = rows("SELECT photo FROM users WHERE email=?", (norm(email),))
+    r = rows("SELECT photo FROM users WHERE email=?", (norm(email),), ttl=0)
     return r[0][0] if r and r[0][0] else None
 
 
@@ -508,7 +588,7 @@ def photos_by_email(emails):
     if not emails:
         return {}
     q = ",".join("?" * len(emails))
-    return {e: p for e, p in rows(f"SELECT email,photo FROM users WHERE email IN ({q}) AND photo IS NOT NULL", tuple(emails)) if p}
+    return {e: p for e, p in rows(f"SELECT email,photo FROM users WHERE email IN ({q}) AND photo IS NOT NULL", tuple(emails), ttl=0) if p}
 
 
 def register_user(email, prenom, nom, password, photo=None):
@@ -534,7 +614,7 @@ def login_user(email, password):
         return "bad"
     if u["locked"] and _now() < datetime.fromisoformat(u["locked"]):
         return "locked"
-    stored = rows("SELECT pwd FROM users WHERE email=?", (email,))[0][0]
+    stored = rows("SELECT pwd FROM users WHERE email=?", (email,), ttl=0)[0][0]
     if not check_pw(password or "", stored):
         fails = u["fails"] + 1
         if fails >= MAX_FAILS:
@@ -671,7 +751,7 @@ def team():
 
 
 def log_login(email, how):
-    r = rows("SELECT ts FROM logins WHERE email=? ORDER BY id DESC LIMIT 1", (norm(email),))
+    r = rows("SELECT ts FROM logins WHERE email=? ORDER BY id DESC LIMIT 1", (norm(email),), ttl=0)
     if r and (_now() - datetime.fromisoformat(r[0][0])).total_seconds() < 600:
         return
     run("INSERT INTO logins(email,ts,how) VALUES(?,?,?)", (norm(email), _now().isoformat(), how))
@@ -686,9 +766,9 @@ def recent_logins(limit=60):
 def chat_image(raw):
     from PIL import Image, ImageOps
     im = ImageOps.exif_transpose(Image.open(io.BytesIO(raw))).convert("RGB")
-    im.thumbnail((900, 900))
+    im.thumbnail((720, 720))
     b = io.BytesIO()
-    im.save(b, "JPEG", quality=76, optimize=True)
+    im.save(b, "JPEG", quality=72, optimize=True)
     return b.getvalue()
 
 
@@ -696,25 +776,42 @@ def send_message(email, author, text, raw=None):
     img = chat_image(raw) if raw else None
     run("INSERT INTO messages(ts,author,text,email,at,img,deleted) VALUES(?,?,?,?,?,?,0)",
         (_now().strftime("%d/%m %H:%M"), author, (text or "").strip(), norm(email), _now().isoformat(), img))
-    return rows("SELECT MAX(id) FROM messages")[0][0]
+    return rows("SELECT MAX(id) FROM messages", ttl=0)[0][0]
 
 
-def fetch_messages(limit=80):
+def chat_fingerprint():
+    """Empreinte légère de la discussion : change à chaque message, suppression ou lecture."""
+    m = rows("SELECT COALESCE(MAX(id),0), COUNT(*), COALESCE(SUM(deleted),0) FROM messages", ttl=0)[0]
+    r = rows("SELECT COALESCE(SUM(last_id),0), COUNT(*) FROM chat_reads", ttl=0)[0]
+    return (m[0], m[1], m[2], r[0], r[1])
+
+
+def chat_head():
+    return rows("SELECT COALESCE(MAX(id),0) FROM messages", ttl=0)[0][0]
+
+
+def fetch_messages(limit=40):
     r = rows("SELECT id,ts,author,text,email,at,deleted,CASE WHEN img IS NULL THEN 0 ELSE 1 END "
-             "FROM messages ORDER BY id DESC LIMIT ?", (limit,))[::-1]
+             "FROM messages ORDER BY id DESC LIMIT ?", (limit,), ttl=0)[::-1]
     return [{"id": i, "ts": ts or "", "author": a or "", "text": t or "", "email": norm(e), "at": at or "",
              "deleted": bool(d), "has_img": bool(h)} for i, ts, a, t, e, at, d, h in r]
 
 
 def message_image(mid):
-    r = rows("SELECT img FROM messages WHERE id=?", (mid,))
-    return r[0][0] if r and r[0][0] else None
+    v = _blob_get(("mimg", mid))
+    if v is None:
+        r = rows("SELECT img FROM messages WHERE id=?", (mid,), ttl=0)
+        v = r[0][0] if r and r[0][0] else b""
+        if v:
+            _blob_put(("mimg", mid), v, cap=120)
+    return v or None
 
 
 def delete_message(mid, email, admin=False):
-    r = rows("SELECT email FROM messages WHERE id=?", (mid,))
+    r = rows("SELECT email FROM messages WHERE id=?", (mid,), ttl=0)
     if r and (admin or (norm(r[0][0]) and norm(r[0][0]) == norm(email))):
         run("UPDATE messages SET deleted=1, text='', img=NULL WHERE id=?", (mid,))
+        _blob_drop(("mimg", mid))
         return True
     return False
 
@@ -726,21 +823,21 @@ def mark_read(email, last_id):
 
 
 def read_state():
-    return {e: i for e, i in rows("SELECT email,last_id FROM chat_reads")}
+    return {e: i for e, i in rows("SELECT email,last_id FROM chat_reads", ttl=0)}
 
 
 def unread_count(email):
-    r = rows("SELECT last_id FROM chat_reads WHERE email=?", (norm(email),))
+    r = rows("SELECT last_id FROM chat_reads WHERE email=?", (norm(email),), ttl=0)
     if not r:  # premier passage : l'historique existant est considéré comme lu
-        mark_read(email, rows("SELECT COALESCE(MAX(id),0) FROM messages")[0][0] or 1)
+        mark_read(email, rows("SELECT COALESCE(MAX(id),0) FROM messages", ttl=0)[0][0] or 1)
         return 0
     return rows("SELECT COUNT(*) FROM messages WHERE id>? AND COALESCE(email,'')<>? AND COALESCE(deleted,0)=0",
-                (r[0][0], norm(email)))[0][0]
+                (r[0][0], norm(email)), ttl=0)[0][0]
 
 
 def latest_from_others(email):
     r = rows("SELECT id,author,text,CASE WHEN img IS NULL THEN 0 ELSE 1 END FROM messages "
-             "WHERE COALESCE(email,'')<>? AND COALESCE(deleted,0)=0 ORDER BY id DESC LIMIT 1", (norm(email),))
+             "WHERE COALESCE(email,'')<>? AND COALESCE(deleted,0)=0 ORDER BY id DESC LIMIT 1", (norm(email),), ttl=0)
     return {"id": r[0][0], "author": r[0][1] or "", "text": r[0][2] or "", "has_img": bool(r[0][3])} if r else None
 
 
@@ -881,7 +978,7 @@ def request_code(email, purpose="reset"):
     email = norm(email)
     if not valid_email(email) or (purpose == "register") == bool(get_user(email)):
         return "unknown"
-    r = rows("SELECT sent FROM logincodes WHERE email=?", (email,))
+    r = rows("SELECT sent FROM logincodes WHERE email=?", (email,), ttl=0)
     if r and r[0][0] and (_now() - datetime.fromisoformat(r[0][0])).total_seconds() < 60:
         return "throttled"
     code = f"{secrets.randbelow(10 ** 6):06d}"
@@ -899,7 +996,7 @@ def request_code(email, purpose="reset"):
 
 def verify_code(email, code):
     email = norm(email)
-    r = rows("SELECT code,expires,tries FROM logincodes WHERE email=?", (email,))
+    r = rows("SELECT code,expires,tries FROM logincodes WHERE email=?", (email,), ttl=0)
     if not r:
         return False
     h, exp, tries = r[0]
@@ -933,7 +1030,7 @@ def check_device_token(t, days=DEVICE_DAYS):
     """Retourne l'e-mail du membre si le jeton est valide (et prolonge sa durée), sinon None."""
     if not t or len(t) < 20:
         return None
-    r = rows("SELECT email,expires FROM devices WHERE token=?", (_thash(t),))
+    r = rows("SELECT email,expires FROM devices WHERE token=?", (_thash(t),), ttl=0)
     if not r or _now() > datetime.fromisoformat(r[0][1]) or not is_allowed(r[0][0]):
         return None
     now = _now()
