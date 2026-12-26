@@ -2,6 +2,7 @@
 import base64
 import hmac
 import html
+import inspect
 import json
 import os
 import threading
@@ -82,8 +83,8 @@ h2,h3{color:var(--gd)!important;font-weight:700!important}
 .kpi span{display:block;color:var(--mu);font-size:.85rem}
 .kpi b{display:block;color:var(--gd);font-size:1.4rem;font-weight:750;line-height:1.3}
 .kpi small{color:var(--mu)}
-.hello{font-size:1.9rem;font-weight:800;color:var(--tx);margin:0;letter-spacing:-.02em}
-.sub{color:var(--mu);margin:.1rem 0 .8rem}
+p.hello{font-size:1.9rem!important;font-weight:800!important;color:var(--tx);margin:0;letter-spacing:-.02em;line-height:1.2}
+p.sub{color:var(--mu);margin:.1rem 0 .8rem;font-size:.98rem}
 .cardtitle{font-weight:700;color:var(--tx);font-size:1rem;margin-bottom:.1rem}
 .cardsub{color:var(--mu);font-size:.82rem;margin-bottom:.4rem}
 .li{padding:.35rem 0;border-bottom:1px solid #eef3e9;font-size:.92rem} .li:last-child{border-bottom:0}
@@ -95,7 +96,7 @@ MOBILE_CSS = """<style>
 .stButton>button,.stDownloadButton>button,[data-testid=stFormSubmitButton]>button{width:100%;min-height:50px;font-size:17px}
 input,select,textarea{font-size:16px!important}
 [data-testid=stMetricValue]{font-size:1.4rem}
-.hello{font-size:1.5rem}
+p.hello{font-size:1.5rem!important}
 </style>"""
 JOURS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
 MOIS = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre",
@@ -127,25 +128,49 @@ def is_admin():
     return bool(u and u["admin"])
 
 
+def flash(msg):
+    """Message de réussite affiché après l'actualisation de la page."""
+    st.session_state.flash_msg = msg
+
+
+def go(page):
+    """Ouvre une autre page (menu, boutons d'action rapide)."""
+    st.session_state.goto = page
+    st.rerun()
+
+
 def brand():
     st.markdown(f'<div style="display:flex;align-items:center;gap:10px;padding-bottom:.8rem">{LOGO}<div style="line-height:1.15">'
                 f'<b style="font-size:24px;color:#2f7d32">SA-TH</b><br><small style="color:#6b7c63">Suivi agricole</small></div></div>',
                 unsafe_allow_html=True)
 
 
+_DEFERRED = "callable" in (inspect.getdoc(st.download_button) or "")
+
+
+def lazy(fn):
+    """Le PDF n'est fabriqué qu'au clic sur « Télécharger » (si la version de Streamlit le permet)."""
+    return fn if _DEFERRED else fn()
+
+
 def pdf_button(label, key, title, headers, data, foot=""):
-    st.download_button(f"⬇ {label}", C.make_pdf(title, headers, data, foot),
+    st.download_button(f"⬇ {label}", lazy(lambda: C.make_pdf(title, headers, data, foot)),
                        file_name=f"SA-TH_{key}_{date.today()}.pdf", mime="application/pdf", key=f"pdf_{key}_{PID()}")
 
 
 def table_with_delete(table, df, key):
-    st.dataframe(df, hide_index=True, width="stretch")
     if len(df):
+        st.dataframe(df, hide_index=True, width="stretch")
         c1, c2 = cols([3, 1])
-        i = c1.selectbox("Supprimer la ligne n°", df["N°"], key=f"sel_{key}_{PID()}")
-        if c2.button("Supprimer", key=f"del_{key}_{PID()}"):
-            run(f"DELETE FROM {table} WHERE id=?", (int(i),))
-            st.rerun()
+        i = c1.selectbox("Ligne à supprimer (n°)", df["N°"], key=f"sel_{key}_{PID()}")
+        with c2.popover("Supprimer", icon=":material/delete:", width="stretch"):
+            st.write(f"Supprimer définitivement la ligne n° {i} ?")
+            if st.button("Oui, supprimer", key=f"del_{key}_{PID()}", type="primary"):
+                run(f"DELETE FROM {table} WHERE id=?", (int(i),))
+                flash("Ligne supprimée")
+                st.rerun()
+    else:
+        st.caption("Rien à afficher pour le moment : utilisez le formulaire ci-dessus.")
 
 
 def all_alerts():
@@ -400,6 +425,8 @@ def login_gate():
             st.stop()
         return
     brand()
+    st.markdown('<p class="hello">Bienvenue 👋</p><p class="sub">Le carnet de bord de vos cultures : budget, activités, '
+                'photos et rapports, partagés avec toute l\'équipe.</p>', unsafe_allow_html=True)
     if st.session_state.get("flash_login"):
         st.success(st.session_state.pop("flash_login"))
     t1, t2 = st.tabs(["Se connecter", "Créer un compte"])
@@ -417,6 +444,22 @@ def kpis(items):
     st.markdown(f'<div class="kpis">{h}</div>', unsafe_allow_html=True)
 
 
+ABR = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."]
+
+
+def _bar(data, **kw):
+    try:
+        st.bar_chart(data, sort=False, **kw)
+    except TypeError:
+        st.bar_chart(data, **kw)
+
+
+def _fr_label(d, mode):
+    if mode == "Mois":
+        return f"{ABR[d.month - 1]} {d.year % 100:02d}"
+    return f"{d.day} {ABR[d.month - 1]}"
+
+
 def expense_chart(pid, mode):
     r = rows("SELECT d,crop,amount FROM expenses WHERE project=?", (pid,))
     if not r:
@@ -429,7 +472,8 @@ def expense_chart(pid, mode):
     pv = df.pivot_table(index="start", columns="crop", values="amount", aggfunc="sum", fill_value=0).sort_index()
     pv = pv.tail({"Jour": 14, "Semaine": 12, "Mois": 12}[mode])
     pv = pv.rename(columns=lambda c: EXP_CROPS.get(c, c))
-    st.bar_chart(pv, color=[COL.get(c, "#8FB996") for c in pv.columns], stack=True, height=280)
+    pv.index = [_fr_label(d, mode) for d in pv.index]
+    _bar(pv, color=[COL.get(c, "#8FB996") for c in pv.columns], stack=True, height=280)
 
 
 def crop_card(pid, k):
@@ -453,12 +497,44 @@ def crop_card(pid, k):
         st.caption(f"Dépenses : {money(C.ptotal(pid, 'expenses', k))}")
 
 
+def quick_actions():
+    acts = [("Dépense", "budget", ":material/add_card:"), ("Activité", "activites", ":material/edit_note:"),
+            ("Photo", "photos", ":material/photo_camera:"), ("Discussion", "discussion", ":material/forum:")]
+    groups = [acts[:2], acts[2:]] if st.session_state.get("mobile") else [acts]
+    for grp in groups:
+        for col, (lab, pg, ic) in zip(st.columns(len(grp)), grp):
+            if col.button(lab, icon=ic, key=f"qa_{pg}", width="stretch"):
+                go(pg)
+
+
+def onboarding(pid):
+    n_act = rows("SELECT COUNT(*) FROM activities WHERE project=?", (pid,))[0][0]
+    n_ph = rows("SELECT COUNT(*) FROM photos WHERE project=?", (pid,))[0][0]
+    steps = [("Saisir le budget de départ", "budget", C.ptotal(pid, "budgets") > 0),
+             ("Renseigner les dates de semis", "cultures", any(get(f"sow_{pid}_{k}") for k in CR)),
+             ("Noter une première activité", "activites", n_act > 0),
+             ("Ajouter une photo de terrain", "photos", n_ph > 0)]
+    done = sum(1 for *_, ok in steps if ok)
+    if done == len(steps):
+        return
+    with st.container(border=True):
+        st.markdown('<div class="cardtitle">🌱 Pour bien démarrer</div><div class="cardsub">Quatre étapes, '
+                    'à votre rythme. Cette carte disparaît quand tout est fait.</div>', unsafe_allow_html=True)
+        st.progress(done / len(steps), text=f"{done} étape(s) sur {len(steps)}")
+        for lab, pg, ok in steps:
+            c1, c2 = st.columns([4, 1])
+            c1.markdown(("✅ " if ok else "⬜ ") + lab)
+            if not ok and c2.button("Faire", key=f"ob_{pg}", width="stretch"):
+                go(pg)
+
+
 def page_dashboard():
     pid = PID()
     p = C.get_project(pid)
     today = date.today()
     prenom = me().split()[0] if me() != "Anonyme" else ""
-    st.markdown(f'<p class="hello">Bonjour{" " + html.escape(prenom) if prenom else ""} 👋</p>', unsafe_allow_html=True)
+    salut = "Bonsoir" if C.local_dt(C._now().isoformat()).hour >= 18 else "Bonjour"
+    st.markdown(f'<p class="hello">{salut}{" " + html.escape(prenom) if prenom else ""} 👋</p>', unsafe_allow_html=True)
     meta = " · ".join(x for x in [p["site"], f"{fdate(p['start'])} → {fdate(p['end'])}"
                                   if (p["start"] or p["end"]) else ""] if x)
     st.markdown(f'<p class="sub">{JOURS[today.weekday()].capitalize()} {today.day} {MOIS[today.month - 1]} {today.year}'
@@ -467,6 +543,8 @@ def page_dashboard():
         st.caption(p["descr"])
     for t in all_alerts():
         st.warning(t, icon="🔔")
+    quick_actions()
+    onboarding(pid)
     tb, te = C.ptotal(pid, "budgets"), C.ptotal(pid, "expenses")
     cnt = lambda t: rows(f"SELECT COUNT(*) FROM {t} WHERE project=?", (pid,))[0][0]  # noqa: E731
     kpis([("Budget total", money(tb), ""), ("Dépenses", money(te), f"{te / tb:.0%} du budget" if tb else ""),
@@ -474,8 +552,6 @@ def page_dashboard():
           ("Activités · Photos", f"{cnt('activities')} · {cnt('photos')}", "")])
     if tb:
         st.progress(min(te / tb, 1.0), text=f"{te / tb:.0%} du budget utilisé")
-    else:
-        st.info("Commencez par saisir votre budget dans « Budget & dépenses ».")
 
     left, right = cols([2, 1])
     with left:
@@ -492,8 +568,8 @@ def page_dashboard():
                         unsafe_allow_html=True)
             cat = rows("SELECT cat, SUM(amount) FROM expenses WHERE project=? GROUP BY cat ORDER BY SUM(amount) DESC", (pid,))
             if cat:
-                st.bar_chart(pd.DataFrame({"Montant": [float(v) for _, v in cat]}, index=[c or "Autre" for c, _ in cat]),
-                             horizontal=True, color="#2F7D32", height=280)
+                _bar(pd.DataFrame({"Montant": [float(v) for _, v in cat]}, index=[c or "Autre" for c, _ in cat]),
+                     horizontal=True, color="#2F7D32", height=280)
             else:
                 st.caption("Aucune dépense enregistrée.")
 
@@ -550,6 +626,7 @@ def page_cultures():
                 if sd:
                     put(f"sow_{pid}_{k}", sd.isoformat())
                 put(f"days_{pid}_{k}", days)
+                flash("Dates enregistrées")
                 st.rerun()
         h = C.harvest(pid, k)
         st.write(f"**Récolte probable :** {h:%d/%m/%Y}" if h else "Saisissez la date de semis.")
@@ -562,6 +639,7 @@ def page_cultures():
         if st.form_submit_button("Ajouter") and t.strip():
             run("INSERT INTO incidents(d,crop,text,author,project) VALUES(?,?,?,?,?)",
                 (d.isoformat(), k, t.strip(), me(), pid))
+            flash("Imprévu enregistré")
             st.rerun()
     r = rows("SELECT id,d,crop,text,author FROM incidents WHERE project=? ORDER BY d DESC,id DESC", (pid,))
     df = pd.DataFrame([(i, fdate(d), CR.get(c, c), t, au or "—") for i, d, c, t, au in r],
@@ -593,6 +671,7 @@ def page_budget():
         if st.form_submit_button("Ajouter le budget") and amt > 0:
             run("INSERT INTO budgets(d,crop,amount,note,author,project) VALUES(?,?,?,?,?,?)",
                 (d.isoformat(), k, amt, note.strip(), me(), pid))
+            flash("Budget ajouté")
             st.rerun()
     r = rows("SELECT id,d,crop,amount,note,author FROM budgets WHERE project=? ORDER BY d DESC,id DESC", (pid,))
     dfb = pd.DataFrame([(i, fdate(d), CROP_ALL.get(c, c), money(a), n, au or "—") for i, d, c, a, n, au in r],
@@ -611,6 +690,7 @@ def page_budget():
         if st.form_submit_button("Ajouter la dépense") and amt > 0:
             run("INSERT INTO expenses(d,crop,cat,label,amount,author,project) VALUES(?,?,?,?,?,?,?)",
                 (d.isoformat(), k, cat, lab.strip(), amt, me(), pid))
+            flash("Dépense enregistrée")
             st.rerun()
     r = rows("SELECT id,d,crop,cat,label,amount,author FROM expenses WHERE project=? ORDER BY d DESC,id DESC", (pid,))
     dfe = pd.DataFrame([(i, fdate(d), CROP_ALL.get(c, c), ct, lb, money(a), au or "—") for i, d, c, ct, lb, a, au in r],
@@ -633,6 +713,7 @@ def page_activites():
         if st.form_submit_button("Ajouter") and t.strip():
             run("INSERT INTO activities(d,crop,text,author,project) VALUES(?,?,?,?,?)",
                 (d.isoformat(), k, t.strip(), me(), pid))
+            flash("Activité enregistrée")
             st.rerun()
     r = rows("SELECT id,d,crop,text,author FROM activities WHERE project=? ORDER BY d DESC,id DESC", (pid,))
     df = pd.DataFrame([(i, fdate(d), CR.get(c, c), t, au or "—") for i, d, c, t, au in r],
@@ -668,11 +749,12 @@ def page_photos():
                 st.warning("Ajoutez au moins une photo.")
             else:
                 ids = []
-                for b in imgs:
-                    try:
-                        ids.append(C.add_photo(pid, d.isoformat(), crop, ident, cap, me(), b))
-                    except Exception:
-                        st.error("Une image n'a pas pu être lue.")
+                with st.spinner("Enregistrement des photos…"):
+                    for b in imgs:
+                        try:
+                            ids.append(C.add_photo(pid, d.isoformat(), crop, ident, cap, me(), b))
+                        except Exception:
+                            st.error("Une image n'a pas pu être lue.")
                 if ids:
                     st.session_state.upk = n + 1
                     st.session_state.flash = "Enregistré : " + ", ".join(C.photo_code(i) for i in ids)
@@ -721,7 +803,7 @@ def page_photos():
         st.session_state.ph_limit = lim + 12
         st.rerun()
     if ph:
-        st.download_button("⬇ PDF des photos (filtre actuel)", C.photos_pdf(pid, ph), f"SA-TH_photos_{date.today()}.pdf",
+        st.download_button("⬇ PDF des photos (filtre actuel)", lazy(lambda: C.photos_pdf(pid, ph)), f"SA-TH_photos_{date.today()}.pdf",
                            "application/pdf", key=f"pdf_ph_{pid}")
 
 
@@ -731,7 +813,7 @@ def page_rapports():
     c1, c2 = cols(2)
     kind = c1.radio("Période", ["Jour", "Semaine", "Mois"], horizontal=True)
     ref = c2.date_input("Date de référence", date.today(), format="DD/MM/YYYY")
-    title, pdf, r = C.report_pdf(kind, ref, pid)
+    r = C.report_data(kind, ref, pid)
     st.caption(f"{C.pname(pid)} · du {r['start']:%d/%m/%Y} au {r['end']:%d/%m/%Y}")
     m1, m2, m3, m4 = cols(4)
     m1.metric("Activités", len(r["a"]))
@@ -742,7 +824,8 @@ def page_rapports():
         st.dataframe(pd.DataFrame(r["data"], columns=C.REPORT_HEAD), hide_index=True, width="stretch")
     else:
         st.info("Rien à signaler sur cette période.")
-    st.download_button("⬇ PDF du rapport", pdf, f"SA-TH_rapport_{kind.lower()}_{r['start']}.pdf",
+    st.download_button("⬇ PDF du rapport", lazy(lambda: C.report_pdf(kind, ref, pid, r=r)[1]),
+                       f"SA-TH_rapport_{kind.lower()}_{r['start']}.pdf",
                        "application/pdf", key=f"pdf_rapport_{pid}")
     u = st.session_state.get("user")
     if u and C.smtp_ready() and st.button("📧 Me l'envoyer par e-mail", key=f"mailme_{pid}"):
@@ -897,13 +980,21 @@ def chat_html(msgs, me_email, me_name):
 def chat_view():
     u = st.session_state.get("user")
     em = u["email"] if u else ""
-    msgs = C.fetch_messages(80)
-    if em and msgs:
-        C.mark_read(em, msgs[-1]["id"])
-        beat()
-    if msgs:
-        st.session_state.seen = msgs[-1]["id"]
-    show_html(chat_html(msgs, em, me()), 430 if st.session_state.get("mobile") else 520)
+    limit = st.session_state.get("chat_limit", 40)
+    mobile = bool(st.session_state.get("mobile"))
+    fp = C.chat_fingerprint()
+    key = (fp, limit, mobile)
+    if st.session_state.get("chat_key") != key or "chat_code" not in st.session_state:
+        msgs = C.fetch_messages(limit)
+        if em and msgs:
+            C.mark_read(em, msgs[-1]["id"])
+        if msgs:
+            st.session_state.seen = msgs[-1]["id"]
+        st.session_state.chat_code = chat_html(msgs, em, me())
+        st.session_state.chat_key = (C.chat_fingerprint(), limit, mobile)
+    st.session_state.chat_total = fp[1]
+    beat()
+    show_html(st.session_state.chat_code, 430 if mobile else 520)
 
 
 def presence_card():
@@ -942,6 +1033,10 @@ def page_discussion():
                 f'{len(tm)} membre(s) · <span style="color:#2f7d32">{len(on)} en ligne</span>'
                 f'{": " + html.escape(", ".join(t["name"].split()[0] for t in on)) if on else ""}</small></div></div>',
                 unsafe_allow_html=True)
+    if st.session_state.get("chat_total", 0) > st.session_state.get("chat_limit", 40):
+        if st.button("⬆ Afficher les messages plus anciens", key="chat_older", type="tertiary"):
+            st.session_state.chat_limit = st.session_state.get("chat_limit", 40) + 40
+            st.rerun()
     chat_view()
     msg = st.chat_input("Écrire un message", accept_file=True, file_type=["jpg", "jpeg", "png", "webp"])
     if msg:
@@ -982,24 +1077,62 @@ def notifier():
     if not u:
         return
     beat()
-    last = C.latest_from_others(u["email"])
-    if last:
-        seen = st.session_state.get("notif_seen")
-        if seen is None:
-            st.session_state.notif_seen = last["id"]
-        elif last["id"] > seen:
-            st.session_state.notif_seen = last["id"]
-            if st.session_state.get("page") != "discussion":
-                apercu = "📷 Photo" if last["has_img"] and not last["text"] else last["text"][:80]
-                st.toast(f"{last['author']} : {apercu}", icon="💬")
-    n = C.unread_count(u["email"])
+    head = C.chat_head()
+    if head != st.session_state.get("notif_head") or time.time() - st.session_state.get("notif_t", 0) > 60:
+        st.session_state.notif_head, st.session_state.notif_t = head, time.time()
+        last = C.latest_from_others(u["email"])
+        if last:
+            seen = st.session_state.get("notif_seen")
+            if seen is None:
+                st.session_state.notif_seen = last["id"]
+            elif last["id"] > seen:
+                st.session_state.notif_seen = last["id"]
+                if st.session_state.get("page") != "discussion":
+                    apercu = "📷 Photo" if last["has_img"] and not last["text"] else last["text"][:80]
+                    st.toast(f"{last['author']} : {apercu}", icon="💬")
+        st.session_state.notif_n = C.unread_count(u["email"])
+    n = st.session_state.get("notif_n", 0)
     if n and st.session_state.get("page") != "discussion":
         if st.button(f"💬 {n} nouveau{'x' if n > 1 else ''} message{'s' if n > 1 else ''}", key="goto_chat",
                      type="primary", width="stretch"):
-            st.session_state.page = "discussion"
-            if "nav_m" in st.session_state:
-                st.session_state.nav_m = "discussion"
+            st.session_state.goto = "discussion"
+            st.session_state.notif_n = 0
             st.rerun(scope="app")
+
+
+def page_aide():
+    st.header("Aide")
+    st.caption("Les réponses aux questions les plus courantes. Pour le reste, écrivez dans la Discussion.")
+    with st.expander("Par où commencer ?", expanded=True):
+        st.markdown("1. Choisissez votre **projet** en haut du menu (ou créez-le dans **Projets**).\n"
+                    "2. Saisissez le **budget de départ** dans **Budget & dépenses**.\n"
+                    "3. Renseignez les **dates de semis** dans **Cultures** : la récolte probable se calcule seule.\n"
+                    "4. Notez vos **activités** et prenez des **photos** au fil des jours.")
+    with st.expander("Enregistrer une dépense ou un budget"):
+        st.markdown("Ouvrez **Budget & dépenses**. Le **budget** se saisit une fois au départ, puis vous pouvez en ajouter "
+                    "quand de nouveaux fonds arrivent. Chaque **dépense** a une date, une culture, une catégorie et un montant. "
+                    "Le solde restant se met à jour tout seul, et une alerte apparaît si le budget est dépassé.")
+    with st.expander("Noter une activité ou un imprévu"):
+        st.markdown("**Activités** : ce qui a été fait (semis, désherbage, arrosage…). **Cultures** : les imprévus (pluie, "
+                    "ravageurs, panne…). Tout apparaît dans les rapports avec le nom de la personne qui l'a saisi.")
+    with st.expander("Prendre des photos de terrain"):
+        st.markdown("Dans **Photos**, touchez **Ajouter des photos**. Indiquez un **identifiant de parcelle** (P1, Planche A2…) "
+                    "pour retrouver vos photos facilement. Sur téléphone, activez l'appareil photo ou importez depuis la galerie. "
+                    "Chaque photo reçoit un code (PH-0001…) que vous pouvez chercher dans la galerie.")
+    with st.expander("Rapports et PDF"):
+        st.markdown("**Rapports** : choisissez jour, semaine ou mois, puis **PDF du rapport**. Chaque section a aussi son PDF. "
+                    "Dans **Mon profil**, choisissez les rapports reçus automatiquement par e-mail.")
+    with st.expander("Discussion et notifications"):
+        st.markdown("**Discussion** : écrivez à toute l'équipe, joignez une photo, voyez qui a lu votre message (✓✓ bleu). "
+                    "Vous pouvez supprimer vos messages. Pour être prévenu **même application fermée**, installez l'application "
+                    "sur l'écran d'accueil du téléphone puis touchez **Activer** dans la bande verte. Réglages dans **Mon profil**.")
+    with st.expander("Installer l'application sur le téléphone"):
+        st.markdown("**Android (Chrome)** : menu ⋮ puis *Installer l'application*. **iPhone (Safari)** : bouton Partager puis "
+                    "*Sur l'écran d'accueil*. Ouvrez ensuite SA-TH depuis son icône.")
+    with st.expander("Mot de passe oublié ou problème de connexion"):
+        st.markdown("Sur l'écran de connexion, utilisez **Mot de passe oublié ?** : un code arrive par e-mail "
+                    "(regardez aussi les courriers indésirables). Après 5 erreurs, le compte est bloqué 15 minutes. "
+                    "Un administrateur peut vous aider depuis **Membres & rapports**.")
 
 
 def page_notifications():
@@ -1039,6 +1172,7 @@ def page_profil():
                 except Exception:
                     st.error("La photo n'a pas pu être lue.")
                 else:
+                    _avatar_b64.clear()
                     set_user(u["email"])
                     st.rerun()
     st.subheader("Mes rapports par e-mail")
@@ -1192,12 +1326,12 @@ def ingest_push():
 
 # ---------- application ----------
 C.ensure_db()
+st.markdown(THEME_CSS, unsafe_allow_html=True)
 login_gate()
 beat()
 ingest_push()
 if "seen" not in st.session_state:
     st.session_state.seen = rows("SELECT COALESCE(MAX(id),0) FROM messages")[0][0]
-st.markdown(THEME_CSS, unsafe_allow_html=True)
 if st.session_state.get("mobile"):
     st.markdown(MOBILE_CSS, unsafe_allow_html=True)
 
@@ -1212,10 +1346,11 @@ PAGES = {
     "discussion": ("Discussion", ":material/forum:", page_discussion),
     "notifications": ("Notifications", ":material/notifications:", page_notifications),
     "profil": ("Mon profil", ":material/account_circle:", page_profil),
+    "aide": ("Aide", ":material/help:", page_aide),
     "membres": ("Membres & rapports", ":material/group:", page_membres),
 }
 NAV = [("PRINCIPAL", ["dashboard", "projets"]), ("TERRAIN", ["cultures", "activites", "photos"]),
-       ("FINANCES", ["budget", "rapports"]), ("ÉQUIPE", ["discussion", "notifications", "profil", "membres"])]
+       ("FINANCES", ["budget", "rapports"]), ("ÉQUIPE", ["discussion", "notifications", "profil", "membres"]), ("AIDE", ["aide"])]
 
 
 def visible(k):
@@ -1259,6 +1394,12 @@ def topbar(page):
 
 if "page" not in st.session_state or st.session_state.page not in PAGES:
     st.session_state.page = "dashboard"
+if "goto" in st.session_state:
+    _p = st.session_state.pop("goto")
+    if _p in PAGES:
+        st.session_state.page = _p
+        if "nav_m" in st.session_state:
+            st.session_state.nav_m = _p
 
 with st.sidebar:
     brand()
@@ -1306,8 +1447,9 @@ with st.sidebar:
 if st.session_state.get("mobile"):
     project_picker()
     opts = [k for k in PAGES if visible(k)]
-    page = st.selectbox("Menu", opts, format_func=label, key="nav_m",
-                        index=opts.index(st.session_state.page) if st.session_state.page in opts else 0)
+    if st.session_state.get("nav_m") not in opts:
+        st.session_state.nav_m = st.session_state.page if st.session_state.page in opts else opts[0]
+    page = st.selectbox("Menu", opts, format_func=label, key="nav_m")
     st.session_state.page = page
     notifier()
 else:
@@ -1329,6 +1471,8 @@ for a_ in all_alerts():
         st.toast(a_, icon="🔔")
         shown.add(a_)
 
+if st.session_state.get("flash_msg"):
+    st.toast(st.session_state.pop("flash_msg"), icon="✅")
 topbar(page)
 PAGES[page][2]()
 bridge()
